@@ -11,6 +11,7 @@
 #     HTS tests & positives, HIV self-test kits (MOH 643B), PrEP new / STI / seroconversion,
 #     ART newly started, Currently on ART (cumulative), EMTCT testing / positives / HAART / HBV
 #     Monthly counts are summed over the range; Currently on ART shows the end-month value.
+#  VL & EID tab: county VL and EID indicators from the NASCOP lab scripts
 #  Output     : Self-contained interactive HTML map + Excel workbook
 #  NASCOP — Strategic Information
 # =============================================================================
@@ -91,9 +92,42 @@ map_title   <- "County-Level HIV Service Provision in Kenya"   # main title on t
 # and cached in outputs/natural_earth. Set add_water <- FALSE to switch off.
 add_water <- TRUE
 
+# County boundary check: each KHIS county shape is compared with an independent reference map
+# of Kenya's 47 counties (geoBoundaries, open data; falls back to Natural Earth). Counties whose
+# KHIS shape is in the wrong place (e.g. Migori) are listed, and with fix_counties = TRUE their
+# shape is replaced by the reference shape. Data still come from KHIS only.
+boundary_check <- TRUE
+fix_counties   <- TRUE
+# Counties that ALWAYS use the reference outline (known KHIS boundary problem)
+force_reference <- c("Taita Taveta")
+ref_url <- paste0("https://github.com/wmgeolab/geoBoundaries/raw/main/releaseData/gbOpen/",
+                  "KEN/ADM1/geoBoundaries-KEN-ADM1_simplified.geojson")
+
 # Logos shown in the title banner (PNG files in a 'logos' folder next to this script)
 logo_moh    <- "logos/moh_logo.png"      # Ministry of Health, Republic of Kenya
 logo_nascop <- "logos/nascop_logo.png"   # NASCOP
+
+# ---- VL and EID (NASCOP lab data) ---------------------------------------------
+# The map reads the county indicator files written by the VL and EID county deck scripts:
+#   vl_county_indicators.csv  (written by export_vl_for_map.R after county_vl_decks_baseR.R)
+#   eid_county_indicators.csv (written by eid_county_decks_baseR.R)
+# Leave the file names "" to use the newest copy found in the folders below.
+add_lab    <- TRUE
+vl_file    <- ""
+eid_file   <- ""
+lab_search <- c(getwd(), path.expand("~/2026/CQUIN- Data"), path.expand("~/2026/EID data"), path.expand("~/2026"))
+eid_period <- ""     # e.g. "Jan - Oct 2026"; "" = taken from the EID output folder name
+# Run the VL and EID analyses as PART of this script (no separate steps):
+#   VL : runs the VL analysis script (county_ta_workbook_baseR*.R) and exports its county indicators
+#   EID: runs eid_county_decks_baseR*.R up to the county indicators (no PowerPoint decks)
+# Leave the script paths "" to use the newest copy found in lab_search.
+run_lab_scripts <- TRUE
+
+# Publish to the live map (https://ekiruik.github.io/KHIS-HIV-Map/) at the end of every run
+publish_after  <- TRUE
+publish_script <- "Publish_KHIS_Map_GitHub.R"   # in the same folder as this script
+vl_ta_script    <- ""   # e.g. "~/2026/CQUIN- Data/county_ta_workbook_baseR_v2.R"
+eid_script      <- ""   # e.g. "~/2026/EID data/eid_county_decks_baseR_5.R"
 
 # Surveillance dashboards (NASCOP) (shown as a bar at the bottom of the map; open in a new tab)
 related_links <- list(
@@ -138,8 +172,8 @@ metrics <- tribble(
 # fill `uid` in del_uid_override (named by code/key) to force a specific element.
 add_delivery <- TRUE
 fy_start_month <- 7                       # Kenya financial year starts in July
-age_lab <- c("<1" = "<1 yr", "1-4" = "1–4 yrs", "2-9" = "2–9 yrs", "5-9" = "5–9 yrs",
-             "10-14" = "10–14 yrs", "15-19" = "15–19 yrs", "20-24" = "20–24 yrs", "25+" = "25+ yrs")
+age_lab <- c("<1" = "<1 yr", "1-4" = "1\u20134 yrs", "2-9" = "2\u20139 yrs", "5-9" = "5\u20139 yrs",
+             "10-14" = "10\u201314 yrs", "15-19" = "15\u201319 yrs", "20-24" = "20\u201324 yrs", "25+" = "25+ yrs")
 child_ages <- c("<1", "1-4", "2-9", "5-9", "10-14")
 art_ages   <- c("<1", "1-4", "5-9", "10-14", "15-19", "20-24", "25+")
 sex_lab    <- c(M = "Male", F = "Female")
@@ -157,12 +191,12 @@ prep_pop <- tribble(
   7,    "Discordant couples",              "F",
   8,    "Vulnerable populations",          "M",
   9,    "Vulnerable populations",          "F",
-  10,   "AYP (15–24 yrs)",                 "M",
-  11,   "AYP (15–24 yrs)",                 "F",
+  10,   "AYP (15\u201324 yrs)",                 "M",
+  11,   "AYP (15\u201324 yrs)",                 "F",
   12,   "Pregnant & breastfeeding women",  "F")
 prep_rows <- function(area, short, start) prep_pop |>
   mutate(code = sprintf("HV01-%02d", start + off), area = area, short = short) |> select(-off)
-spoint <- c("ANC", "L&D", "PNC ≤6 wks", "PNC >6 wks")
+spoint <- c("ANC", "L&D", "PNC \u22646 wks", "PNC >6 wks")
 
 del_cat <- bind_rows(
   tibble(area = "HIV testing (HTS)", short = "HTS tests (facility)", code = "HV01-03"),
@@ -296,7 +330,7 @@ navy_ramp <- c("#DEEBF7", "#9ECAE1", "#4292C6", "#2171B5", "#1F4E79")
 end_date <- as.Date(paste0(end_period, "01"), "%Y%m%d")
 months   <- format(seq(end_date, by = "-1 month", length.out = n_months), "%Y%m")  # latest first
 mlab     <- function(pe) format(as.Date(paste0(pe, "01"), "%Y%m%d"), "%b %Y")
-all_lab  <- paste0("Last ", n_months, " months (", mlab(tail(months, 1)), " – ", mlab(months[1]), ")")
+all_lab  <- paste0("Last ", n_months, " months (", mlab(tail(months, 1)), " \u2013 ", mlab(months[1]), ")")
 
 # ---- 2. KHIS API HELPERS -----------------------------------------------------
 auth_mode   <- NULL
@@ -436,7 +470,7 @@ shp <- shp |>
   mutate(ou_name = str_squish(str_remove(ou_name, regex("\\s*County$", ignore_case = TRUE)))) |>
   arrange(ou_name)
 
-# ---- 4a. CLEAN BOUNDARIES (fixes misplaced shapes, e.g. Migori) -------------
+# ---- 4a. CLEAN BOUNDARIES (fixes misplaced shapes, e.g. Taita Taveta) -------
 # KHIS polygons can contain stray pieces: parts with latitude/longitude swapped, parts
 # outside Kenya, or tiny fragments far from the county. These are fixed or dropped, and
 # each county's label goes on its main (largest) piece.
@@ -455,16 +489,16 @@ clean_geom <- function(g, nm) {
     if (in_kenya(p)) { out[[length(out) + 1]] <- p; next }
     sp <- swap_xy(p)
     if (in_kenya(sp)) { out[[length(out) + 1]] <- sp
-      geom_log <<- c(geom_log, paste0(nm, ": part with lat/long swapped — corrected")); next }
-    geom_log <<- c(geom_log, paste0(nm, ": part outside Kenya — removed"))
+      geom_log <<- c(geom_log, paste0(nm, ": part with lat/long swapped \u2014 corrected")); next }
+    geom_log <<- c(geom_log, paste0(nm, ": part outside Kenya \u2014 removed"))
   }
-  if (!length(out)) { geom_log <<- c(geom_log, paste0(nm, ": no valid shape left — kept original")); return(g) }
+  if (!length(out)) { geom_log <<- c(geom_log, paste0(nm, ": no valid shape left \u2014 kept original")); return(g) }
   if (length(out) > 1) {
     pl   <- st_sfc(out)                                   # planar (degrees) for area/distance
     a    <- as.numeric(st_area(pl)); main <- which.max(a)
     d    <- as.numeric(st_distance(pl, pl[main]))
     keep <- a >= 0.02 * max(a) | d <= 0.3
-    if (any(!keep)) geom_log <<- c(geom_log, paste0(nm, ": ", sum(!keep), " stray fragment(s) far from the county — removed"))
+    if (any(!keep)) geom_log <<- c(geom_log, paste0(nm, ": ", sum(!keep), " stray fragment(s) far from the county \u2014 removed"))
     out <- out[keep]
   }
   st_multipolygon(lapply(out, unclass))
@@ -475,6 +509,122 @@ st_geometry(shp) <- st_sfc(g_clean, crs = crs_shp)
 shp <- st_make_valid(shp)
 if (length(geom_log)) { cat("\nBOUNDARY FIXES:\n"); cat(paste0("  ", geom_log, "\n"), sep = "") } else
   cat("Boundaries checked: no misplaced pieces found.\n")
+
+# ---- 4a-2. CHECK EACH COUNTY AGAINST A REFERENCE MAP OF KENYA ------------------
+bcheck <- NULL; ref_ok <- FALSE
+if (boundary_check && map_level == 2) {
+  ref_file <- file.path(out_dir, "natural_earth", "kenya_counties_reference.geojson")
+  dir.create(dirname(ref_file), showWarnings = FALSE, recursive = TRUE)
+  if (!file.exists(ref_file)) try(download.file(ref_url, ref_file, mode = "wb", quiet = TRUE), silent = TRUE)
+  ref <- if (file.exists(ref_file) && file.size(ref_file) > 1000)
+    tryCatch(st_read(ref_file, quiet = TRUE) |> transmute(ref_name = shapeName), error = function(e) NULL)
+  if (is.null(ref) && requireNamespace("rnaturalearth", quietly = TRUE))
+    ref <- tryCatch(rnaturalearth::ne_download(scale = 10, type = "states", category = "cultural",
+                                               returnclass = "sf") |>
+                      filter(admin == "Kenya") |> transmute(ref_name = name), error = function(e) NULL)
+  if (is.null(ref) || !nrow(ref)) {
+    message("\n*** Reference county map could not be downloaded (", ref_url, ").\n",
+            "*** Boundary check and Taita Taveta fix were NOT applied. Check internet access to github.com,\n",
+            "*** or download that file and save it as: ", normalizePath(ref_file, mustWork = FALSE))
+  } else {
+    nk   <- function(x) gsub("[^a-z]", "", tolower(str_remove_all(x, regex("county|city", ignore_case = TRUE))))
+    ref_ok <- TRUE
+    ref  <- st_make_valid(st_transform(ref, 4326)); ref$key <- nk(ref$ref_name)
+    refp <- st_set_crs(st_geometry(ref), NA)
+    khp  <- st_set_crs(st_geometry(shp), NA)
+    area <- function(g) if (length(g) && !all(st_is_empty(g))) sum(as.numeric(st_area(g))) else 0
+    hits <- st_intersects(khp, refp)
+    bcheck <- map_dfr(seq_len(nrow(shp)), function(i) {
+      same <- which(ref$key == nk(shp$ou_name[i]))[1]
+      a_kh <- area(khp[i])
+      ov   <- vapply(hits[[i]], function(j) area(suppressWarnings(st_intersection(khp[i], refp[j]))), numeric(1))
+      best <- if (length(ov)) hits[[i]][which.max(ov)] else NA_integer_
+      in_right <- if (!is.na(same) && same %in% hits[[i]]) ov[hits[[i]] == same] else 0
+      tibble(County = shp$ou_name[i],
+             `Reference county found` = !is.na(same),
+             `% of KHIS shape inside the right county` = round(100 * in_right / max(a_kh, 1e-12), 1),
+             `% of the county covered by KHIS shape`   = if (is.na(same)) NA_real_ else
+               round(100 * in_right / max(area(refp[same]), 1e-12), 1),
+             `KHIS shape mostly lies in` = if (is.na(best)) "outside Kenya" else ref$ref_name[best],
+             `Distance between centres (km)` = if (is.na(same)) NA_real_ else
+               round(111 * as.numeric(st_distance(st_centroid(khp[i]), st_centroid(refp[same]))), 0))
+    }) |>
+      mutate(Status = case_when(
+        !`Reference county found` ~ "NO REFERENCE",
+        `% of KHIS shape inside the right county` < 50 |
+          nk(`KHIS shape mostly lies in`) != nk(County) ~ "WRONG PLACE",
+        `% of KHIS shape inside the right county` < 75 |
+          `% of the county covered by KHIS shape` < 75 ~ "CHECK",
+        TRUE ~ "OK"))
+    bad <- bcheck |> filter(Status != "OK")
+    cat("\nCOUNTY BOUNDARY CHECK (KHIS vs reference map):", sum(bcheck$Status == "OK"), "of",
+        nrow(bcheck), "counties OK\n")
+    if (nrow(bad)) print(as.data.frame(bad[, c("County", "% of KHIS shape inside the right county",
+                                              "% of the county covered by KHIS shape",
+                                              "KHIS shape mostly lies in", "Distance between centres (km)",
+                                              "Status")]), row.names = FALSE)
+    if (fix_counties) {
+      fixme <- which(bcheck$Status == "WRONG PLACE" |
+                     (nk(shp$ou_name) %in% nk(force_reference) & bcheck$`Reference county found`))
+      for (i in fixme) {
+        same <- which(ref$key == nk(shp$ou_name[i]))[1]
+        st_geometry(shp)[i] <- st_cast(st_geometry(ref)[same], "MULTIPOLYGON")
+        bcheck$Status[i] <- paste0("FIXED (reference shape used", 
+                                   if (nk(shp$ou_name[i]) %in% nk(force_reference)) ", forced" else "", ")")
+      }
+      if (length(fixme)) cat("Replaced with the reference shape:", paste(shp$ou_name[fixme], collapse = ", "), "\n")
+    }
+  }
+}
+
+# ---- 4a-3. MATCH EVERY KHIS COUNTY TO ONE SHAPE --------------------------------
+# KHIS can hold an old/duplicate county org unit that has the boundary while the active one
+# (that carries the data) has none — the county then shows grey ("No data"). Here every KHIS
+# org unit is linked by NAME to one drawn shape, and data are attached to that shape.
+nkey <- function(x) gsub("[^a-z]", "", tolower(str_remove_all(x, regex("county|city", ignore_case = TRUE))))
+shp$key    <- nkey(shp$ou_name)
+ou_tbl$key <- nkey(ou_tbl$ou_name)
+match_log  <- character(0)
+# a) two shapes with the same county name -> keep the one that best matches the reference map
+for (k in unique(shp$key[duplicated(shp$key)])) {
+  idx <- which(shp$key == k)
+  sc  <- vapply(idx, function(i) {
+    g <- st_set_crs(st_geometry(shp)[i], NA)
+    if (ref_ok && k %in% ref$key) {
+      r <- st_set_crs(st_geometry(ref)[which(ref$key == k)[1]], NA)
+      x <- suppressWarnings(st_intersection(g, r)); if (length(x)) sum(as.numeric(st_area(x))) else 0
+    } else sum(as.numeric(st_area(g)))
+  }, numeric(1))
+  keep <- idx[which.max(sc)]
+  match_log <- c(match_log, paste0(shp$ou_name[keep], ": ", length(idx), " shapes in KHIS \u2014 kept the correct one"))
+  shp <- shp[-setdiff(idx, keep), ]
+}
+# b) KHIS counties with no shape at all -> use the reference outline
+miss <- ou_tbl |> filter(!key %in% shp$key) |> distinct(key, .keep_all = TRUE)
+if (nrow(miss)) {
+  if (ref_ok) {
+    for (r in seq_len(nrow(miss))) {
+      j <- which(ref$key == miss$key[r])[1]
+      if (is.na(j)) { match_log <- c(match_log, paste0(miss$ou_name[r], ": no shape in KHIS or reference map \u2014 not drawn")); next }
+      new <- st_sf(ou_uid = miss$ou_uid[r],
+                   ou_name = str_squish(str_remove(miss$ou_name[r], regex("\\s*County$", ignore_case = TRUE))),
+                   parent = miss$parent[r], key = miss$key[r],
+                   geometry = st_cast(st_geometry(ref)[j], "MULTIPOLYGON"))
+      new <- st_set_crs(new, st_crs(shp)); st_geometry(new) <- attr(shp, "sf_column")
+      shp <- rbind(shp[, names(new)], new)
+      match_log <- c(match_log, paste0(new$ou_name, ": no shape in KHIS \u2014 reference outline used"))
+    }
+  } else match_log <- c(match_log, paste0(miss$ou_name, ": no shape in KHIS \u2014 not drawn"))
+}
+shp <- arrange(shp, ou_name)
+# c) link every KHIS org unit id to the drawn shape with the same name
+ou_map <- setNames(shp$ou_uid[match(ou_tbl$key, shp$key)], ou_tbl$ou_uid)
+ou_map[shp$ou_uid] <- shp$ou_uid
+dup_ids <- ou_tbl$ou_uid[!ou_tbl$ou_uid %in% shp$ou_uid & !is.na(ou_map[ou_tbl$ou_uid])]
+if (length(dup_ids)) match_log <- c(match_log, paste0(ou_tbl$ou_name[match(dup_ids, ou_tbl$ou_uid)],
+                                                      ": data from a second KHIS org unit linked to the drawn shape"))
+if (length(match_log)) { cat("\nCOUNTY MATCHING:\n"); cat(paste0("  ", unique(match_log), "\n"), sep = "") }
+map_ou <- function(d) d |> mutate(ou_uid = unname(ou_map[ou_uid])) |> filter(!is.na(ou_uid))
 
 ou_order <- shp$ou_uid
 # label position = point inside the county's largest piece
@@ -488,10 +638,14 @@ lab_pts <- do.call(rbind, lapply(st_geometry(shp), function(g)
 colnames(lab_pts) <- c("X", "Y")
 # Manual label positions if a name still sits in the wrong place: c(longitude, latitude)
 label_override <- list(
-  # "Migori" = c(34.42, -1.06)
+  "Taita Taveta" = c(38.40, -3.45)
 )
+nk2 <- function(x) gsub("[^a-z]", "", tolower(str_remove_all(x, regex("county|city", ignore_case = TRUE))))
+# (label overrides apply only when the county outline itself was corrected, so a label is
+#  never moved away from its shape)
+if (!ref_ok) label_override <- list()
 for (nm in names(label_override)) {
-  k <- which(tolower(shp$ou_name) == tolower(nm))
+  k <- which(nk2(shp$ou_name) == nk2(nm))
   if (length(k)) lab_pts[k, ] <- label_override[[nm]]
 }
 
@@ -574,7 +728,7 @@ raw <- map_dfr(seq_len(nrow(services)), function(i) {
   message("Pulling ", services$service[i], " ...")
   pull_reporting(services$uid[i]) |> mutate(svc = services$key[i])
 })
-if (!nrow(raw)) stop("KHIS returned no reporting data for ", mlab(tail(months, 1)), " – ", mlab(months[1]))
+if (!nrow(raw)) stop("KHIS returned no reporting data for ", mlab(tail(months, 1)), " \u2013 ", mlab(months[1]))
 
 sum_na <- function(x) if (all(is.na(x))) NA_real_ else sum(x, na.rm = TRUE)
 nv     <- function(v) unname(as.numeric(v))          # NA -> null in the browser
@@ -586,6 +740,7 @@ add_rates <- function(d) d |>
          rate_ot   = pct(actual_ot, expected))
 
 county <- raw |>
+  map_ou() |>
   mutate(metric = case_when(str_ends(dx, "ACTUAL_REPORTS_ON_TIME") ~ "actual_ot",
                             str_ends(dx, "ACTUAL_REPORTS")         ~ "actual",
                             str_ends(dx, "EXPECTED_REPORTS")       ~ "expected")) |>
@@ -677,6 +832,7 @@ if (add_delivery) {
     tibble(uid = df$dx, pe = df$pe, ou_uid = df$ou, value = as.numeric(df$value))
   })
   if (!nrow(del_raw)) del_raw <- tibble(uid = character(), pe = character(), ou_uid = character(), value = numeric())
+  del_raw <- map_ou(del_raw)
   del_cat <- mutate(del_cat, ix = row_number() - 1L)            # 0-based index for the browser
 
   del_long <- del_cat |>
@@ -737,7 +893,7 @@ if (add_delivery) {
   if (nrow(st_rows)) { cat("\nHIV self-test kits used, Kenya", mlab(months[1]), ":\n")
     cat(sprintf("  %-40s %s\n", st_rows$variable, scales::comma(st_rows$khis_kenya)), sep = "") }
   n_bad <- sum(abs(check$diff) > 0.5, na.rm = TRUE)
-  cat("\nDATA CHECK: county totals vs KHIS Kenya value —", nrow(check) - n_bad, "of", nrow(check),
+  cat("\nDATA CHECK: county totals vs KHIS Kenya value \u2014", nrow(check) - n_bad, "of", nrow(check),
       "item-months match exactly.\n")
   if (n_bad) { cat("  Mismatches (first 15):\n")
     print(head(as.data.frame(filter(check, abs(diff) > 0.5) |>
@@ -783,6 +939,145 @@ if (add_delivery) {
   cat("\nService delivery loaded:", length(areas), "programme areas,", nrow(del_cat), "variables.\n")
 }
 
+# ---- 5c. VL AND EID (from the NASCOP VL and EID lab scripts) -------------------
+lab_js <- NULL; lab_wide <- NULL
+if (add_lab) {
+  find_newest <- function(pattern) {
+    roots <- unique(lab_search[dir.exists(lab_search)])
+    f <- unlist(lapply(roots, function(r) list.files(r, pattern = pattern, recursive = TRUE,
+                                                     full.names = TRUE, ignore.case = TRUE)))
+    if (!length(f)) "" else f[which.max(file.mtime(f))]
+  }
+  # --- run the VL and EID analyses now (each in its own workspace) -----------
+  if (run_lab_scripts) {
+    if (!nzchar(vl_ta_script)) vl_ta_script <- find_newest("^county_ta_workbook.*\\.R$")
+    if (!nzchar(eid_script))   eid_script   <- find_newest("^eid_county_decks.*\\.R$")
+    if (nzchar(vl_ta_script) && file.exists(vl_ta_script)) {
+      message("Running VL analysis: ", vl_ta_script, " ...")
+      ev <- new.env()
+      ok <- tryCatch({ source(vl_ta_script, local = ev, encoding = "UTF-8"); TRUE },
+                     error = function(e) { message("  ! VL analysis failed: ", conditionMessage(e)); FALSE })
+      if (ok && all(c("IND", "grp_levels", "period_lab", "data_dir") %in% ls(ev, all.names = TRUE))) {
+        vl_rows <- lapply(names(ev$IND), function(id) {
+          d <- ev$IND[[id]]
+          if (is.null(d) || is.null(d$value) || length(d$value) != length(ev$grp_levels)) return(NULL)
+          data.frame(County = ifelse(ev$grp_levels == "Kenya", "National", ev$grp_levels), Indicator = id,
+                     Value = suppressWarnings(as.numeric(d$value)),
+                     Status = if (is.null(d$status)) NA_character_ else as.character(d$status),
+                     Period = ev$period_lab, stringsAsFactors = FALSE) })
+        vl_file <- file.path(ev$data_dir, "vl_county_indicators.csv")
+        write.csv(do.call(rbind, Filter(Negate(is.null), vl_rows)), vl_file, row.names = FALSE)
+        message("  VL county indicators written: ", vl_file)
+      } else if (ok) message("  ! VL analysis ran but did not create IND / grp_levels / period_lab / data_dir.")
+      rm(ev); invisible(gc())
+    } else message("VL analysis script not found (county_ta_workbook_baseR*.R) — using the last vl_county_indicators.csv if any.")
+    if (nzchar(eid_script) && file.exists(eid_script)) {
+      message("Running EID analysis: ", eid_script, " (indicators only, no decks) ...")
+      el <- readLines(eid_script, warn = FALSE, encoding = "UTF-8")
+      stop_at <- c(grep("Write one \\.pptx", el), grep("^# 8\\. SLIDES", el))
+      if (length(stop_at)) el <- el[seq_len(min(stop_at) - 1)]
+      ee <- new.env()
+      ok <- tryCatch({ eval(parse(text = el, encoding = "UTF-8"), envir = ee); TRUE },
+                     error = function(e) { message("  ! EID analysis failed: ", conditionMessage(e)); FALSE })
+      if (ok && exists("out_dir", envir = ee, inherits = FALSE)) {
+        eid_file <- file.path(ee$out_dir, "eid_county_indicators.csv")
+        if (!nzchar(eid_period) && exists("per_lab", envir = ee, inherits = FALSE)) eid_period <- ee$per_lab
+        message("  EID county indicators: ", eid_file)
+      }
+      rm(ee); invisible(gc())
+    } else message("EID script not found (eid_county_decks_baseR*.R) — using the last eid_county_indicators.csv if any.")
+  }
+  if (!nzchar(vl_file) || !file.exists(vl_file))  vl_file  <- find_newest("^vl_county_indicators.*\\.csv$")
+  if (!nzchar(eid_file) || !file.exists(eid_file)) eid_file <- find_newest("^eid_county_indicators.*\\.csv$")
+  shp_key <- nkey(shp$ou_name)
+  rag <- function(v, r, higher = TRUE)
+    ifelse(is.na(v), NA_character_, if (higher) ifelse(v >= r[1], "Green", ifelse(v >= r[2], "Amber", "Red"))
+                                    else ifelse(v <= r[1], "Green", ifelse(v <= r[2], "Amber", "Red")))
+  lab_item <- function(label, unit, hi, cty, val, stat = NULL) {
+    k <- nkey(cty); i <- match(shp_key, k)
+    natv <- val[k %in% c("national", "kenya")][1]
+    if (!is.null(stat)) { stat[!stat %in% c("Green", "Amber", "Red")] <- NA; if (all(is.na(stat[i]))) stat <- NULL }
+    list(label = label, unit = unit, hi = hi, values = nv(val[i]),
+         status = if (is.null(stat)) NULL else unname(stat[i]), national = nv(natv))
+  }
+  groups <- list(); wide_cols <- list()
+
+  # --- Viral load -------------------------------------------------------------
+  if (nzchar(vl_file) && file.exists(vl_file)) {
+    vl <- read.csv(vl_file, stringsAsFactors = FALSE, check.names = FALSE)
+    vl_cat <- tribble(
+      ~id,           ~label,                                      ~unit, ~hi,
+      "vl_cov",      "VL coverage",                               "%",   TRUE,
+      "vl_cov_lt15", "VL coverage, children <15",                 "%",   TRUE,
+      "vl_cov_15p",  "VL coverage, 15+",                          "%",   TRUE,
+      "supp",        "Suppressed (<200 copies/mL)",               "%",   TRUE,
+      "supp_lt15",   "Suppressed <200, children <15",             "%",   TRUE,
+      "supp_15p",    "Suppressed <200, 15+",                      "%",   TRUE,
+      "supp_pmtct",  "Suppressed <200, PBFW",                     "%",   TRUE,
+      "hvl_fu",      "High VL (\u2265200) with a repeat VL",           "%",   TRUE,
+      "hvl_resupp",  "Re-suppressed at the repeat VL",            "%",   TRUE,
+      "tat_med",     "Median turnaround (collection to result)",  "d",   FALSE,
+      "tat_within",  "Results within 14 days",                    "%",   TRUE,
+      "rejection",   "Samples rejected or failed",                "%",   FALSE,
+      "on_art",      "On ART",                                    "n",   TRUE,
+      "eligible",    "VL-eligible clients",                       "n",   TRUE,
+      "clients",     "Clients with a valid VL",                   "n",   TRUE,
+      "hvl",         "Clients with high VL (\u2265200)",               "n",   FALSE,
+      "samples",     "VL samples collected",                      "n",   TRUE)
+    vl_cat <- filter(vl_cat, id %in% vl$Indicator)
+    items <- lapply(seq_len(nrow(vl_cat)), function(r) {
+      d <- vl[vl$Indicator == vl_cat$id[r], ]
+      lab_item(vl_cat$label[r], vl_cat$unit[r], vl_cat$hi[r], d$County, d$Value,
+               if (vl_cat$unit[r] == "n" || !"Status" %in% names(d)) NULL else d$Status)
+    })
+    for (r in seq_len(nrow(vl_cat))) wide_cols[[paste0("VL: ", vl_cat$label[r])]] <- items[[r]]$values
+    vl_per <- if ("Period" %in% names(vl)) vl$Period[1] else ""
+    groups[[length(groups) + 1]] <- list(label = "Viral load", period = vl_per, items = items,
+      source = "NASCOP VL lab database; KHIS MOH 731",
+      note = "Suppressed = VL <200 copies/mL (National ART guidelines 2025); latest valid result per client.")
+    cat("VL indicators loaded from", vl_file, "(", nrow(vl_cat), "indicators )\n")
+  } else message("VL: no vl_county_indicators.csv found \u2014 run export_vl_for_map.R after the VL deck script.")
+
+  # --- Early infant diagnosis -------------------------------------------------
+  if (nzchar(eid_file) && file.exists(eid_file)) {
+    ed <- read.csv(eid_file, stringsAsFactors = FALSE, check.names = FALSE)
+    num <- function(col) if (col %in% names(ed)) suppressWarnings(as.numeric(ed[[col]])) else rep(NA_real_, nrow(ed))
+    rule <- list(cov = c(95, 80), timely = c(85, 70), fu = c(85, 70), pos = c(1, 2), tat = c(14, 21), chg = c(0, -15))
+    need <- num("PMTCT need (period)"); pcr1 <- num("HEI with 1st PCR")
+    e_items <- list(
+      lab_item("1st PCR coverage of PMTCT need", "%", TRUE,  ed$County, num("Coverage of need %"),
+               rag(num("Coverage of need %"), rule$cov)),
+      lab_item("1st PCR by 2 months (timely)",   "%", TRUE,  ed$County, num("Timely 1st PCR %"),
+               rag(num("Timely 1st PCR %"), rule$timely)),
+      lab_item("6-month follow-up PCR",          "%", TRUE,  ed$County, num("6-month follow-up %"),
+               rag(num("6-month follow-up %"), rule$fu)),
+      lab_item("1st PCR positivity",             "%", FALSE, ed$County, num("Positivity %"),
+               rag(num("Positivity %"), rule$pos, FALSE)),
+      lab_item("Median days collection to test", "d", FALSE, ed$County, num("Median collect-to-test days"),
+               rag(num("Median collect-to-test days"), rule$tat, FALSE)),
+      lab_item("Samples tested within 14 days",  "%", TRUE,  ed$County, num("Within 14 days %")),
+      lab_item("Change in HEI tested vs last year", "%", TRUE, ed$County, num("Change %"),
+               rag(num("Change %"), rule$chg)),
+      lab_item("HEI with a 1st PCR",             "n", TRUE,  ed$County, pcr1),
+      lab_item("PMTCT need (period)",            "n", TRUE,  ed$County, need),
+      lab_item("HEI without a 1st PCR (gap)",    "n", FALSE, ed$County, pmax(need - pcr1, 0)),
+      lab_item("Rejected or redo samples",       "n", FALSE, ed$County, num("Rejected/redo")))
+    for (it in e_items) wide_cols[[paste0("EID: ", it$label)]] <- it$values
+    ep <- if (nzchar(eid_period)) eid_period else {
+      x <- sub("^EID_Decks_", "", basename(dirname(eid_file)))
+      x <- gsub("([A-Za-z])-([A-Za-z])", "\\1 - \\2", x); gsub("([A-Za-z])([0-9]{4})", "\\1 \\2", x) }
+    groups[[length(groups) + 1]] <- list(label = "Early infant diagnosis (EID)", period = ep, items = e_items,
+      source = "NASCOP EID lab database; NSDCC estimates",
+      note = "Coverage = HEI with a 1st PCR \u00F7 PMTCT need; each infant counted once.")
+    cat("EID indicators loaded from", eid_file, "\n")
+  } else message("EID: no eid_county_indicators.csv found \u2014 run eid_county_decks_baseR.R first.")
+
+  if (length(groups)) {
+    lab_js <- list(groups = groups)
+    lab_wide <- as_tibble(c(list(County = shp$ou_name), wide_cols), .name_repair = "minimal")
+  }
+}
+
 # ---- 6. INTERACTIVE MAP ------------------------------------------------------
 periods  <- c(months, "ALL")
 p_labels <- c(mlab(months), all_lab)
@@ -820,7 +1115,7 @@ js_data <- list(
   periods  = lapply(seq_along(periods), function(i)
     list(pe = periods[i], label = p_labels[i],
          short = if (periods[i] == "ALL") "All" else format(as.Date(paste0(periods[i], "01"), "%Y%m%d"), "%b"))),
-  v = js_v, nat = js_nat, del = del_js,
+  v = js_v, nat = js_nat, del = del_js, lab = lab_js,
   fy_n = if (exists("fy_n")) fy_n else n_months)
 
 # Header card: latest-month national reporting rate per service
@@ -833,7 +1128,7 @@ header_rows <- paste0(
   "<td style='text-align:right'><span style='display:inline-block;min-width:52px;text-align:center;",
   "padding:1px 6px;border-radius:10px;font-weight:700;background:", rag(latest$rate), ";color:",
   ifelse(!is.na(latest$rate) & (latest$rate < 50 | latest$rate >= 95), "white", "#222"), "'>",
-  ifelse(is.na(latest$rate), "–", sprintf("%.1f%%", latest$rate)), "</span></td>",
+  ifelse(is.na(latest$rate), "\u2013", sprintf("%.1f%%", latest$rate)), "</span></td>",
   "<td style='text-align:right;padding-left:8px;color:#666;font-size:11px'>",
   ifelse(is.na(latest$expected), "",
          paste0(scales::comma(latest$actual, accuracy = 1), "/", scales::comma(latest$expected, accuracy = 1))),
@@ -842,11 +1137,11 @@ header_rows <- paste0(
 title_html <- paste0(
   "<div class='kh-card' id='kh-sum' style='max-width:340px'>",
   "<div class='kh-h'>Kenya reporting rate</div>",
-  "<div class='kh-sub' style='margin-bottom:6px'>All services · ", mlab(months[1]),
-  " · rate (actual/expected reports)</div>",
+  "<div class='kh-sub' style='margin-bottom:6px'>All services \u00B7 ", mlab(months[1]),
+  " \u00B7 rate (actual/expected reports)</div>",
   "<table style='font-size:12px;border-collapse:collapse'>", header_rows, "</table>",
-  "<div style='font-size:10px;color:#999;margin-top:6px'>Source: KHIS (DHIS2) · extracted ",
-  format(Sys.Date(), "%d %b %Y"), " · Target ", rate_target, "%</div></div>")
+  "<div style='font-size:10px;color:#999;margin-top:6px'>Source: KHIS (DHIS2) \u00B7 extracted ",
+  format(Sys.Date(), "%d %b %Y"), " \u00B7 Target ", rate_target, "%</div></div>")
 
 map_css <- "
 .kh-card{background:rgba(255,255,255,.97);padding:10px 12px;border-radius:8px;
@@ -896,6 +1191,7 @@ map_css <- "
 .kh-art th:first-child{text-align:left}
 .kh-art td{padding:1px 4px;text-align:right}
 .kh-art td:first-child{text-align:left;white-space:nowrap}
+.kh-art td{white-space:nowrap}
 .kh-art tr.sel td{background:#eef3f9}
 .kh-quick{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}
 .kh-quick button{border:1px solid #c9d3df;background:#f4f7fb;border-radius:12px;padding:3px 8px;
@@ -909,20 +1205,28 @@ map_css <- "
 map_js <- "
 function(el, x, D) {
   var map = this, ous = D.ous, names = D.names, NA_COL = '#D9D9D9', NM = D.n_months;
-  if (map.attributionControl) map.attributionControl.setPrefix('Source: KHIS (DHIS2) · NASCOP');
+  if (map.attributionControl) map.attributionControl.setPrefix('Source: KHIS (DHIS2) \\u00B7 NASCOP');
   var RB = [0, 50, 80, 90, 95], RC = ['#d73027', '#fc8d59', '#fee08b', '#91cf60', '#1a9850'];
-  var RL = ['< 50%', '50 – 79%', '80 – 89%', '90 – 94%', '95% +'];
+  var RL = ['< 50%', '50 \\u2013 79%', '80 \\u2013 89%', '90 \\u2013 94%', '95% +'];
   var HAS_DEL = !!(D.del && D.del.areas && D.del.areas.length);
-  var st = {mode: 'rep', s: 0, m: 0, p: 0, ar: 0, vw: 0, f: 0, t: 0}, ALL = D.periods.length - 1;
+  var HAS_LAB = !!(D.lab && D.lab.groups && D.lab.groups.length);
+  var HAS_TABS = HAS_DEL || HAS_LAB;
+  var SC_COL = {Green: '#1E8E3E', Amber: '#C77700', Red: '#C0392B'};
+  var st = {mode: 'rep', s: 0, m: 0, p: 0, ar: 0, vw: 0, f: 0, t: 0, lg: 0, li: 0}, ALL = D.periods.length - 1;
 
   /* ---------- helpers ---------- */
   function lyr(id) { return map.layerManager.getLayer('shape', id); }
   function ok(v) { return v !== null && v !== undefined && !isNaN(v); }
   function isDel() { return st.mode === 'del'; }
-  function isRate() { return !isDel() && D.metrics[st.m].type === 'rate'; }
-  function n0(v) { return ok(v) ? Math.round(v).toLocaleString('en-US') : '–'; }
-  function fmtR(v, rate) { return !ok(v) ? '–' : (rate ? v.toFixed(1) + '%' : n0(v)); }
-  function fmt(v) { return fmtR(v, isRate()); }
+  function isLab() { return st.mode === 'lab'; }
+  function isRate() { return st.mode === 'rep' && D.metrics[st.m].type === 'rate'; }
+  function G() { return D.lab.groups[st.lg]; }
+  function LI() { return G().items[st.li]; }
+  function fmtU(v, u) { if (!ok(v)) return '\\u2013';
+    return u === '%' ? v.toFixed(1) + '%' : u === 'd' ? Math.round(v) + ' days' : Math.round(v).toLocaleString('en-US'); }
+  function n0(v) { return ok(v) ? Math.round(v).toLocaleString('en-US') : '\\u2013'; }
+  function fmtR(v, rate) { return !ok(v) ? '\\u2013' : (rate ? v.toFixed(1) + '%' : n0(v)); }
+  function fmt(v) { return isLab() ? fmtU(v, LI().unit) : fmtR(v, isRate()); }
   function data_area() { return D.area === 'County' ? 'counties' : 'sub-counties'; }
   function arr(v) { return Array.isArray(v) ? v : [v]; }
 
@@ -937,11 +1241,11 @@ function(el, x, D) {
     return n0(mm.key === 'rate_ot' ? a_on : a) + '/' + n0(e);
   }
   function fracC(mIdx, j) {
-    if (isDel()) return '';
+    if (st.mode !== 'rep') return '';
     return frac(mIdx, repVals(st.s, I_AOT, st.p)[j], repVals(st.s, I_ACT, st.p)[j], repVals(st.s, I_EXP, st.p)[j]);
   }
   function fracN() {
-    if (isDel()) return '';
+    if (st.mode !== 'rep') return '';
     return frac(st.m, repNat(st.s, I_AOT, st.p), repNat(st.s, I_ACT, st.p), repNat(st.s, I_EXP, st.p));
   }
 
@@ -961,19 +1265,22 @@ function(el, x, D) {
     return s;
   }
   function curVals() {
+    if (isLab()) return LI().values;
     if (!isDel()) return repVals(st.s, st.m, st.p);
     var a = A(), v = V(), ps = months(a);
     return ous.map(function(id, j) { return viewCounty(v, a, j, ps); });
   }
-  function curNat() { return isDel() ? viewNat(V(), A()) : repNat(st.s, st.m, st.p); }
+  function curNat() { return isLab() ? LI().national : isDel() ? viewNat(V(), A()) : repNat(st.s, st.m, st.p); }
   function rangeLab() {
     if (A().stock) return 'As at ' + D.periods[st.t].label;
     if (st.f === st.t) return D.periods[st.t].label;
-    return D.periods[st.f].label + ' – ' + D.periods[st.t].label + ' (' + (st.f - st.t + 1) + ' months)';
+    return D.periods[st.f].label + ' \\u2013 ' + D.periods[st.t].label + ' (' + (st.f - st.t + 1) + ' months)';
   }
-  function plab() { return isDel() ? rangeLab() : D.periods[st.p].label; }
-  function selLabel() { return isDel() ? A().label : D.metrics[st.m].label; }
-  function selSub() { return isDel() ? V().label : D.services[st.s].label; }
+  function plab() { return isLab() ? G().period : isDel() ? rangeLab() : D.periods[st.p].label; }
+  function selLabel() { return isLab() ? LI().label : isDel() ? A().label : D.metrics[st.m].label; }
+  function selSub() { return isLab() ? G().label : isDel() ? V().label : D.services[st.s].label; }
+  function labStatus(j) { var s = LI().status; return s ? s[j] : null; }
+  function hasStatus() { return isLab() && !!LI().status; }
 
   function qbreaks(vs) {
     var v = vs.filter(ok).sort(function(a, b) { return a - b; });
@@ -986,8 +1293,9 @@ function(el, x, D) {
     return br.filter(function(b, i, a) { return i === 0 || b > a[i - 1]; });
   }
   function colourRate(v) { var c = RC[0]; for (var i = 0; i < RB.length; i++) if (v >= RB[i]) c = RC[i]; return c; }
-  function colour(v, br) {
+  function colour(v, br, j) {
     if (!ok(v)) return NA_COL;
+    if (hasStatus() && j !== undefined) { var sc = labStatus(j); return SC_COL[sc] || '#9ECAE1'; }
     if (isRate()) return colourRate(v);
     if (br.length < 2) return D.ramp[D.ramp.length - 1];
     var nb = br.length - 1;
@@ -1046,8 +1354,9 @@ function(el, x, D) {
   var mOpts = ''; for (var i0 = NM - 1; i0 >= 0; i0--) mOpts += '<option value=\"' + i0 + '\">' + D.periods[i0].label + '</option>';
 
   fBox.innerHTML =
-    (HAS_DEL ? '<div class=\"kh-tabs\"><button data-mode=\"rep\" class=\"on\">Service reporting</button>' +
-               '<button data-mode=\"del\">Service delivery</button></div>' : '') +
+    (HAS_TABS ? '<div class=\"kh-tabs\"><button data-mode=\"rep\" class=\"on\">Reporting</button>' +
+               (HAS_DEL ? '<button data-mode=\"del\">Service delivery</button>' : '') +
+               (HAS_LAB ? '<button data-mode=\"lab\">VL &amp; EID</button>' : '') + '</div>' : '') +
     '<div class=\"kh-h\" style=\"margin-top:2px\">Filters</div>' +
     '<div id=\"kh-repf\"><label>Service</label><select id=\"kh-s\">' + opt(D.services, 'label') + '</select>' +
     '<label>Indicator</label><select id=\"kh-m\">' + opt(D.metrics, 'label') + '</select>' +
@@ -1062,21 +1371,34 @@ function(el, x, D) {
       '<div class=\"kh-quick\"><button data-q=\"1\">Last month</button><button data-q=\"3\">Last 3 mo</button>' +
       '<button data-q=\"fy\">FY to date</button><button data-q=\"' + NM + '\">Last ' + NM + ' mo</button></div>' +
       '<div class=\"kh-note\" id=\"kh-note\"></div></div>' : '') +
+    (HAS_LAB ? '<div id=\"kh-labf\" style=\"display:none\"><label>Programme</label><select id=\"kh-lg\">' +
+      opt(D.lab.groups, 'label') + '</select><label>Indicator</label><select id=\"kh-li\"></select>' +
+      '<div class=\"kh-note\" id=\"kh-lnote\"></div></div>' : '') +
     '<label class=\"kh-chk\" style=\"text-transform:none;letter-spacing:0;font-weight:400\">' +
     '<input type=\"checkbox\" id=\"kh-lab\" checked> Show ' + (D.area === 'County' ? 'county' : 'sub-county') + ' names</label>';
   var q = function(s) { return fBox.querySelector(s); };
   var sS = q('#kh-s'), sM = q('#kh-m'), sP = q('#kh-p'), bPrev = q('#kh-prev'), bNext = q('#kh-next'), cLab = q('#kh-lab');
   var sAr = q('#kh-ar'), sVw = q('#kh-vw'), sF = q('#kh-f'), sT = q('#kh-t'), note = q('#kh-note');
+  var sLg = q('#kh-lg'), sLi = q('#kh-li'), lnote = q('#kh-lnote');
+  function buildLabItems() { if (sLi) { sLi.innerHTML = opt(G().items, 'label'); if (st.li >= G().items.length) st.li = 0; } }
   function buildViews() { if (sVw) { sVw.innerHTML = opt(A().views, 'label'); if (st.vw >= A().views.length) st.vw = 0; } }
 
   /* ---------- national summary card (top left) ---------- */
   var sumEl = el.querySelector('#kh-sum'), sumRep = sumEl ? sumEl.innerHTML : '';
   function setSummary() {
     if (!sumEl) return;
+    if (isLab()) {
+      var gg = G(), hh = '<div class=\"kh-h\">' + gg.label + ' \\u2014 National</div><div class=\"kh-sub\" style=\"margin-bottom:6px\">' +
+        gg.period + '</div><table class=\"kh-art\">';
+      gg.items.forEach(function(it, k) {
+        hh += '<tr' + (k === st.li ? ' class=\"sel\"' : '') + '><td>' + it.label + '</td><td>' + fmtU(it.national, it.unit) + '</td></tr>';
+      });
+      sumEl.innerHTML = hh + '</table>'; return;
+    }
     if (!isDel()) { sumEl.innerHTML = sumRep; return; }
     var a = A(), ps = months(a);
-    var h = '<div class=\"kh-h\">' + a.label + '</div><div class=\"kh-sub\" style=\"margin-bottom:6px\">Kenya · ' +
-            rangeLab() + (a.stock ? '' : ' · sum of months') + '</div><table class=\"kh-art\">';
+    var h = '<div class=\"kh-h\">' + a.label + '</div><div class=\"kh-sub\" style=\"margin-bottom:6px\">Kenya \\u00B7 ' +
+            rangeLab() + (a.stock ? '' : ' \\u00B7 sum of months') + '</div><table class=\"kh-art\">';
     a.views.forEach(function(v, k) {
       if (v.kind === 'item') return;
       h += '<tr' + (k === st.vw ? ' class=\"sel\"' : '') + (k === 0 ? ' style=\"font-weight:800\"' : '') +
@@ -1099,8 +1421,8 @@ function(el, x, D) {
   function setTitle() {
     tEl.innerHTML = (D.logo_l ? '<img src=\"' + D.logo_l + '\" alt=\"Ministry of Health\">' : '') +
       '<div class=\"tx\"><div class=\"t1\">' + D.title + '</div>' +
-      '<div class=\"t2\">' + selLabel() + ' &nbsp;·&nbsp; ' + selSub() + '</div>' +
-      '<div class=\"t3\">' + plab() + ' &nbsp;·&nbsp; Source: KHIS (DHIS2)</div></div>' +
+      '<div class=\"t2\">' + selLabel() + ' &nbsp;\\u00B7&nbsp; ' + selSub() + '</div>' +
+      '<div class=\"t3\">' + plab() + ' &nbsp;\\u00B7&nbsp; Source: ' + (isLab() ? G().source : 'KHIS (DHIS2)') + '</div></div>' +
       (D.logo_r ? '<img src=\"' + D.logo_r + '\" alt=\"NASCOP\">' : '');
   }
 
@@ -1134,7 +1456,7 @@ function(el, x, D) {
   /* ---------- popups ---------- */
   function head(j, rank, nR) {
     return '<div class=\"kh-h\" style=\"font-size:15px\">' + names[j] + '</div>' +
-      '<div class=\"kh-sub\">' + (isDel() ? A().label : D.services[st.s].label) + ' · ' + plab() + '</div>' +
+      '<div class=\"kh-sub\">' + (isLab() ? G().label : isDel() ? A().label : D.services[st.s].label) + ' \\u00B7 ' + plab() + '</div>' +
       (rank ? '<div class=\"kh-sub\" style=\"margin-top:2px\">Rank ' + rank + ' of ' + nR + ' on ' +
               (isDel() ? V().label.toLowerCase() : selLabel().toLowerCase()) + '</div>' : '');
   }
@@ -1165,11 +1487,29 @@ function(el, x, D) {
       trend(monthSeries(function(p) { return viewCounty(V(), a, j, [p]); }), false, 255, 46, false) + '</div>';
   }
 
+  function popLab(j, rank, nR) {
+    var gg = G(), rows = '';
+    gg.items.forEach(function(it, k) {
+      var sc = it.status ? it.status[j] : null;
+      rows += '<tr' + (k === st.li ? ' class=\"sel\"' : '') + '><td>' + it.label + '</td><td><b style=\"color:' +
+              (SC_COL[sc] || '#1B1B1B') + '\">' + fmtU(it.values[j], it.unit) + '</b></td><td style=\"color:#888\">' +
+              fmtU(it.national, it.unit) + '</td></tr>';
+    });
+    return '<div style=\"font:12px Segoe UI,Arial;width:330px\">' + head(j, rank, nR) +
+      '<table class=\"kh-art\" style=\"width:100%;margin:6px 0\"><tr><th>Indicator</th><th>County</th><th>National</th></tr>' +
+      rows + '</table><div class=\"kh-sub\">Colour: green = good, amber = needs attention, red = priority</div></div>';
+  }
+
   /* ---------- render ---------- */
   function render() {
+    if (HAS_TABS) fBox.querySelectorAll('.kh-tabs button').forEach(function(b) { b.className = (b.getAttribute('data-mode') === st.mode) ? 'on' : ''; });
+    q('#kh-repf').style.display = (st.mode === 'rep') ? '' : 'none';
+    if (HAS_LAB) {
+      q('#kh-labf').style.display = isLab() ? '' : 'none';
+      sLg.value = st.lg; sLi.value = st.li;
+      lnote.innerHTML = 'Period: <b>' + G().period + '</b>. ' + (G().note || '');
+    }
     if (HAS_DEL) {
-      fBox.querySelectorAll('.kh-tabs button').forEach(function(b) { b.className = (b.getAttribute('data-mode') === st.mode) ? 'on' : ''; });
-      q('#kh-repf').style.display = isDel() ? 'none' : '';
       q('#kh-delf').style.display = isDel() ? '' : 'none';
       sAr.value = st.ar; sVw.value = st.vw; sF.value = st.f; sT.value = st.t;
       sF.disabled = A().stock;
@@ -1179,7 +1519,7 @@ function(el, x, D) {
     sS.value = st.s; sM.value = st.m; sP.value = st.p;
     bPrev.disabled = (st.p === ALL || st.p >= NM - 1);
     bNext.disabled = (st.p === ALL || st.p <= 0);
-    var v = curVals(), br = isRate() ? [] : qbreaks(v);
+    var v = curVals(), br = (isRate() || hasStatus()) ? [] : qbreaks(v);
     setTitle(); setLabels(v); setSummary();
 
     var ranked = v.map(function(val, j) { return {j: j, val: val}; }).filter(function(r) { return ok(r.val); })
@@ -1189,14 +1529,14 @@ function(el, x, D) {
     ous.forEach(function(id, j) {
       var l = lyr(id); if (!l) return;
       var val = v[j];
-      l.setStyle({fillColor: colour(val, br), fillOpacity: 0.88, weight: 1, color: 'white'});
+      l.setStyle({fillColor: colour(val, br, j), fillOpacity: 0.88, weight: 1, color: 'white'});
       var fr = fracC(st.m, j);
-      var tip = '<b>' + names[j] + '</b><br>' + selLabel() + (isDel() ? ' · ' + selSub() : '') + ': <b>' + fmt(val) + '</b>' +
+      var tip = '<b>' + names[j] + '</b><br>' + selLabel() + (isDel() ? ' \\u00B7 ' + selSub() : '') + ': <b>' + fmt(val) + '</b>' +
                 (fr ? '<br><span style=\"color:#555\">' + fr + ' reports (actual/expected)</span>' : '') +
                 (isDel() ? '<br><span style=\"color:#777\">' + plab() + '</span>' : '');
       if (l.getTooltip()) l.setTooltipContent(tip); else l.bindTooltip(tip, {sticky: true});
-      var pop = isDel() ? popDel(j, rank[j], ranked.length) : popRep(j, rank[j], ranked.length);
-      if (l.getPopup()) l.setPopupContent(pop); else l.bindPopup(pop, {maxWidth: 290});
+      var pop = isLab() ? popLab(j, rank[j], ranked.length) : isDel() ? popDel(j, rank[j], ranked.length) : popRep(j, rank[j], ranked.length);
+      if (l.getPopup()) l.setPopupContent(pop); else l.bindPopup(pop, {maxWidth: 345});
     });
 
     /* legend */
@@ -1205,23 +1545,46 @@ function(el, x, D) {
             selSub() + '<br>' + plab() + '</div>' +
             '<div style=\"margin-bottom:6px\">Kenya: <b style=\"font-size:14px;color:' + D.navy + '\">' + fmt(curNat()) + '</b>' +
             (fN ? '<br><span class=\"kh-sub\">' + fN + ' reports (actual/expected)</span>' : '') + '</div>';
-    if (isRate()) {
+    if (hasStatus()) {
+      [['Green', 'good'], ['Amber', 'needs attention'], ['Red', 'priority']].forEach(function(x) {
+        h += '<div><i class=\"kh-sw\" style=\"background:' + SC_COL[x[0]] + '\"></i>' + x[1] + '</div>'; });
+    } else if (isRate()) {
       for (var i = RC.length - 1; i >= 0; i--)
         h += '<div><i class=\"kh-sw\" style=\"background:' + RC[i] + '\"></i>' + RL[i] + '</div>';
     } else {
       for (var k = br.length - 1; k >= 1; k--)
-        h += '<div><i class=\"kh-sw\" style=\"background:' + colour(br[k], br) + '\"></i>' + fmt(br[k - 1]) + ' – ' + fmt(br[k]) + '</div>';
+        h += '<div><i class=\"kh-sw\" style=\"background:' + colour(br[k], br) + '\"></i>' + fmt(br[k - 1]) + ' \\u2013 ' + fmt(br[k]) + '</div>';
       if (br.length === 1) h += '<div><i class=\"kh-sw\" style=\"background:' + D.ramp[D.ramp.length - 1] + '\"></i>' + fmt(br[0]) + '</div>';
     }
-    h += '<div><i class=\"kh-sw\" style=\"background:' + NA_COL + '\"></i>No data' + (isDel() ? '' : ' / not expected') + '</div>';
+    h += '<div><i class=\"kh-sw\" style=\"background:' + NA_COL + '\"></i>No data' + (st.mode === 'rep' ? ' / not expected' : '') + '</div>';
     lBox.innerHTML = h;
 
     /* trend + county list */
+    if (isLab()) {
+      var it = LI(), worstFirst = ranked.slice();
+      if (it.hi) worstFirst.reverse();                       // lowest values are worst when higher is better
+      var tl = '<div class=\"kh-h\">' + (it.status ? 'Counties needing most support' : 'Highest 5 ' + data_area()) + '</div>' +
+               '<div class=\"kh-sub\" style=\"margin-bottom:4px\">' + it.label + ' \\u00B7 ' + G().period + '</div><table class=\"kh-list\">';
+      (it.status ? worstFirst : ranked).slice(0, 8).forEach(function(r) {
+        var sc = it.status ? it.status[r.j] : null;
+        tl += '<tr><td>' + names[r.j] + '</td><td style=\"text-align:right\"><b style=\"color:' + (SC_COL[sc] || '#1B1B1B') + '\">' +
+              fmt(r.val) + '</b></td></tr>';
+      });
+      tl += '</table>';
+      if (it.status) {
+        var cnt = {Green: 0, Amber: 0, Red: 0};
+        it.status.forEach(function(s) { if (cnt[s] !== undefined) cnt[s]++; });
+        tl += '<div class=\"kh-sub\" style=\"margin-top:6px\"><b style=\"color:' + SC_COL.Green + '\">' + cnt.Green + ' green</b> \\u00B7 <b style=\"color:' +
+              SC_COL.Amber + '\">' + cnt.Amber + ' amber</b> \\u00B7 <b style=\"color:' + SC_COL.Red + '\">' + cnt.Red + ' red</b> ' + data_area() + '</div>';
+      }
+      tBox.innerHTML = tl;
+      return;
+    }
     var series = isDel() ? monthSeries(function(p) { return viewNat(V(), A(), [p]); })
                          : monthSeries(function(p) { return repNat(st.s, st.m, p); });
     var t = '<div class=\"kh-h\">Kenya trend</div><div class=\"kh-sub\" style=\"margin-bottom:4px\">' +
-            selSub() + ' · ' + selLabel() + (isRate() ? ' · dashed = ' + D.target + '% target' : '') +
-            (isDel() ? ' · by month' : '') + ' · click a bar</div>' + trend(series, isRate(), 266, 60, true);
+            selSub() + ' \\u00B7 ' + selLabel() + (isRate() ? ' \\u00B7 dashed = ' + D.target + '% target' : '') +
+            (isDel() ? ' \\u00B7 by month' : '') + ' \\u00B7 click a bar</div>' + trend(series, isRate(), 266, 60, true);
     var lowFirst = isRate(), list = ranked.slice();
     if (lowFirst) list.reverse();
     list = list.slice(0, 5);
@@ -1249,10 +1612,15 @@ function(el, x, D) {
   }
 
   /* ---------- events ---------- */
+  if (HAS_TABS) fBox.querySelectorAll('.kh-tabs button').forEach(function(b) {
+    b.addEventListener('click', function() { st.mode = b.getAttribute('data-mode'); render(); });
+  });
+  if (HAS_LAB) {
+    sLg.addEventListener('change', function() { st.lg = +sLg.value; st.li = 0; buildLabItems(); render(); });
+    sLi.addEventListener('change', function() { st.li = +sLi.value; render(); });
+    buildLabItems();
+  }
   if (HAS_DEL) {
-    fBox.querySelectorAll('.kh-tabs button').forEach(function(b) {
-      b.addEventListener('click', function() { st.mode = b.getAttribute('data-mode'); render(); });
-    });
     sAr.addEventListener('change', function() { st.ar = +sAr.value; st.vw = 0; buildViews(); render(); });
     sVw.addEventListener('change', function() { st.vw = +sVw.value; render(); });
     sF.addEventListener('change', function() { st.f = +sF.value; if (st.t > st.f) st.t = st.f; render(); });
@@ -1403,7 +1771,7 @@ addFilter(wb, "All data", rows = 1, cols = 1:ncol(long))
 # Sheet 3: datasets used
 addWorksheet(wb, "Datasets")
 writeData(wb, "Datasets", services |> transmute(Service = service, `KHIS dataset` = dataset, UID = uid,
-                                                Months = paste(mlab(tail(months, 1)), "–", mlab(months[1]))),
+                                                Months = paste(mlab(tail(months, 1)), "\u2013", mlab(months[1]))),
           headerStyle = hs)
 setColWidths(wb, "Datasets", cols = 1:4, widths = c(30, 70, 14, 22))
 
@@ -1434,7 +1802,7 @@ if (add_delivery && !is.null(del_long)) {
   }
   # latest month
   wide_sheet(paste("Delivery", format(end_date, "%b %Y")),
-             paste0("Service delivery by ", tolower(area_lab), ": ", mlab(months[1]), " · Source: KHIS"),
+             paste0("Service delivery by ", tolower(area_lab), ": ", mlab(months[1]), " \u00B7 Source: KHIS"),
              filter(dl, pe == months[1]),
              with(filter(check, pe == months[1]), setNames(kenya, variable)))
   # last n months: flows summed, cumulative (On ART) = end-month value
@@ -1443,7 +1811,7 @@ if (add_delivery && !is.null(del_long)) {
     summarise(value = if (first(stock)) sum_na(value[pe == months[1]]) else sum_na(value), .groups = "drop")
   wide_sheet(paste("Delivery", n_months, "months"),
              paste0("Service delivery: ", all_lab, " (monthly counts summed; On ART = value at ",
-                    mlab(months[1]), ") · Source: KHIS"), d12,
+                    mlab(months[1]), ") \u00B7 Source: KHIS"), d12,
              with(check |> left_join(select(del_cat, ix, stock), by = "ix") |>
                     group_by(variable) |>
                     summarise(k = if (first(stock)) sum_na(kenya[pe == months[1]]) else sum_na(kenya), .groups = "drop"),
@@ -1489,5 +1857,33 @@ if (add_delivery && !is.null(del_long)) {
   freezePane(wb, "Data check", firstRow = TRUE)
   addFilter(wb, "Data check", rows = 1, cols = 1:ncol(chk_out))
 }
+if (!is.null(lab_wide)) {
+  addWorksheet(wb, "VL & EID")
+  writeData(wb, "VL & EID", lab_wide, headerStyle = hs)
+  setColWidths(wb, "VL & EID", cols = 1, widths = 20)
+  setColWidths(wb, "VL & EID", cols = 2:ncol(lab_wide), widths = 14)
+  setRowHeights(wb, "VL & EID", rows = 1, heights = 60)
+  freezePane(wb, "VL & EID", firstActiveRow = 2, firstActiveCol = 2)
+}
+if (!is.null(bcheck)) {
+  addWorksheet(wb, "Boundary check")
+  writeData(wb, "Boundary check", bcheck, headerStyle = hs)
+  setColWidths(wb, "Boundary check", cols = 1:ncol(bcheck), widths = c(20, 12, 16, 16, 22, 14, 28))
+  conditionalFormatting(wb, "Boundary check", cols = ncol(bcheck), rows = 2:(nrow(bcheck) + 1),
+                        type = "notContains", rule = "OK", style = createStyle(bgFill = "#F8CBAD"))
+  freezePane(wb, "Boundary check", firstRow = TRUE)
+}
 saveWorkbook(wb, out_xlsx, overwrite = TRUE)
 message("Workbook saved: ", normalizePath(out_xlsx))
+
+# ---- 8. PUBLISH TO THE LIVE MAP ----------------------------------------------
+if (publish_after) {
+  ps <- if (file.exists(publish_script)) publish_script else
+          list.files(getwd(), pattern = "^Publish_KHIS_Map_GitHub.*\\.R$", full.names = TRUE)[1]
+  if (!is.na(ps) && file.exists(ps)) {
+    message("\nPublishing to the live map with ", ps, " ...")
+    tryCatch(source(ps, local = new.env(), encoding = "UTF-8"),
+             error = function(e) message("  ! Publishing failed: ", conditionMessage(e),
+                                         "\n    The map is saved locally; run ", ps, " to retry."))
+  } else message("Publish script not found next to this script — map saved locally only.")
+}
