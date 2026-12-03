@@ -123,6 +123,38 @@ eid_period <- ""     # e.g. "Jan - Oct 2026"; "" = taken from the EID output fol
 # Leave the script paths "" to use the newest copy found in lab_search.
 run_lab_scripts <- TRUE
 
+# Testing labs on the VL & EID tab (conventional labs + POC sites)
+#   lab_sites.csv (in this folder) lists the sites. It is created the first time with the 15
+#   conventional VL/EID labs on the NASCOP VL and EID dashboards. Add POC sites as new rows:
+#     site, type = POC, services = VL;EID (or VL or EID), county, mfl_code (or khis_search)
+#   Any site not in conventional_labs (below) is shown as POC.
+#   Locations come from KHIS facility coordinates (by MFL code, else by name search).
+#   If a site cannot be found, type its lat / lon in the file.
+show_lab_sites <- TRUE
+# The 15 conventional VL/EID labs in Kenya. Any other site in lab_sites.csv is treated as POC.
+conventional_labs <- c(
+  "MIGORI COUNTY REFERRAL HOSPITAL LAB", "KNH Nairobi", "KEMRI/Walter Reed CRC Lab, Kericho",
+  "AMPATH Care Lab, Eldoret", "KISUMU CRH LAB", "KU Teaching and Referral Hospital", "Coast PGH Lab",
+  "BUSIA CRH LAB", "Edarp Nairobi", "KEMRI CDC HIV/R Lab, Kisumu", "KEMRI,Alupe HIV Lab", "NHRL Nairobi",
+  "Nyumbani Diagnostic Lab", "KEMRI,Nairobi HIV Lab", "BOMU LAB")
+lab_sites_file <- "lab_sites.csv"
+
+# Road distance from each health facility to the lab that tests its samples (VL and EID).
+# Facility -> lab pairs come from the VL and EID line lists used by the two lab scripts;
+# facility and lab coordinates come from KHIS; the road distance from OpenStreetMap (OSRM).
+calc_distance     <- TRUE
+osrm_server       <- "https://router.project-osrm.org"   # or your own OSRM server
+distance_cache    <- "road_distance_cache.csv"           # saved routes: reruns only ask for new ones
+khis_fac_cache    <- "khis_facilities.csv"               # facility coordinates from KHIS (refreshed every 30 days)
+facility_level    <- 5                                   # KHIS level of health facilities
+far_km            <- 100                                 # "far" facility threshold (km)
+vl_linelist_file  <- ""   # optional: VL line list (.csv/.xlsx/.rds) if not found inside the VL script
+eid_linelist_file <- ""   # optional: EID line list (.csv/.xlsx/.rds) if not found inside the EID script
+col_facility_code <- ""   # optional: force the column names, e.g. "mfl_code"
+col_facility_name <- ""   # e.g. "facility"
+col_lab           <- "Lab Tested In"   # lab that tested the sample (conventional lab or POC site)
+lab_code_map      <- c()  # only if the lab column holds numbers, e.g. c("1" = "KEMRI,Nairobi HIV Lab", "2" = "KEMRI CDC HIV/R Lab, Kisumu")
+
 # Publish to the live map (https://ekiruik.github.io/KHIS-HIV-Map/) at the end of every run
 publish_after  <- TRUE
 publish_script <- "Publish_KHIS_Map_GitHub.R"   # in the same folder as this script
@@ -383,15 +415,40 @@ khis_login <- function() {
   list(mode = NULL, res = res)
 }
 
-dhis_get <- function(path, query = list(), simplify = TRUE) {
+# Every KHIS analytics answer is saved (khis_analytics_cache.rds). If KHIS analytics is down
+# (e.g. "referenced table does not exist ... analytics job"), the last saved answer is used instead.
+an_cache_file <- "khis_analytics_cache.rds"
+.an_cache <- new.env()
+if (file.exists(an_cache_file)) try(list2env(readRDS(an_cache_file), envir = .an_cache), silent = TRUE)
+used_cache <- FALSE; analytics_down <- FALSE
+an_down_msg <- "analytics job|referenced table does not exist|42P01|analytics tables"
+khis_request <- function(path, query = list(), simplify = TRUE) {
   request(base_url) |>
     req_url_path_append("api", path) |>
     req_url_query(!!!query, .multi = "explode") |>
     add_auth() |>
     req_timeout(600) |>
     req_retry(max_tries = 3) |>
+    req_error(body = function(resp) {                     # show KHIS's own reason (e.g. for HTTP 409)
+      b <- tryCatch(resp_body_json(resp), error = function(e) NULL)
+      if (!is.null(b$message)) paste0("KHIS says: ", b$message, " [", path, "]") else paste0("[", path, "]")
+    }) |>
     req_perform() |>
     resp_body_json(simplifyVector = simplify)
+}
+dhis_get <- function(path, query = list(), simplify = TRUE) {
+  if (!grepl("^analytics", path)) return(khis_request(path, query, simplify))
+  key <- paste(path, simplify, paste(names(query), vapply(query, function(x) paste(x, collapse = "|"), ""),
+                                     sep = "=", collapse = "&"))
+  res <- tryCatch(khis_request(path, query, simplify), error = function(e) {
+    if (grepl(an_down_msg, conditionMessage(e), ignore.case = TRUE)) {
+      analytics_down <<- TRUE
+      if (exists(key, envir = .an_cache, inherits = FALSE)) { used_cache <<- TRUE; return(get(key, envir = .an_cache)) }
+    }
+    stop(e)
+  })
+  assign(key, res, envir = .an_cache)
+  res
 }
 
 # Connection test
@@ -711,11 +768,11 @@ geo_labels <- tribble(
 message(nrow(shp), " polygons loaded.")
 
 # ---- 5. PULL REPORTING DATA --------------------------------------------------
-pull_reporting <- function(uid) {
+pull_reporting <- function(uid, pes = months) {
   res <- dhis_get("analytics.json", list(
     dimension = c(paste0("dx:", paste0(uid, c(".ACTUAL_REPORTS", ".ACTUAL_REPORTS_ON_TIME",
                                               ".EXPECTED_REPORTS"), collapse = ";")),
-                  paste0("pe:", paste(months, collapse = ";")),
+                  paste0("pe:", paste(pes, collapse = ";")),
                   ou_dim),
     skipMeta = "true"))
   if (!length(res$rows)) return(tibble(dx = character(), pe = character(),
@@ -724,11 +781,35 @@ pull_reporting <- function(uid) {
   tibble(dx = df$dx, pe = df$pe, ou_uid = df$ou, value = as.numeric(df$value))
 }
 
+pull_errors <- character(0)
 raw <- map_dfr(seq_len(nrow(services)), function(i) {
   message("Pulling ", services$service[i], " ...")
-  pull_reporting(services$uid[i]) |> mutate(svc = services$key[i])
+  d <- tryCatch(pull_reporting(services$uid[i]), error = function(e) {
+    if (analytics_down) {                                  # KHIS analytics tables missing: retrying will not help
+      pull_errors <<- c(pull_errors, paste0(services$service[i], ": ", gsub("\\s+", " ", conditionMessage(e))))
+      return(NULL) }
+    message("  ! ", gsub("\\s+", " ", conditionMessage(e)), "\n    retrying month by month ...")
+    # a 409 usually means KHIS refused one part of the request: get each month on its own and skip the refused ones
+    bind_rows(lapply(months, function(p) tryCatch(pull_reporting(services$uid[i], p), error = function(e2) {
+      pull_errors <<- c(pull_errors, paste0(services$service[i], " ", mlab(p), ": ", gsub("\\s+", " ", conditionMessage(e2))))
+      NULL })))
+  })
+  if (is.null(d) || !nrow(d)) return(NULL)
+  mutate(d, svc = services$key[i])
 })
-if (!nrow(raw)) stop("KHIS returned no reporting data for ", mlab(tail(months, 1)), " \u2013 ", mlab(months[1]))
+if (length(pull_errors)) {
+  message("\n  ! KHIS refused ", length(pull_errors), " request(s) (left blank on the map):")
+  message(paste0("    ", head(unique(pull_errors), 15), collapse = "\n"))
+}
+if (!nrow(raw)) {
+  if (analytics_down) stop("KHIS analytics is not available right now (the KHIS analytics tables are being rebuilt or ",
+    "the analytics job failed). Nothing was changed.\n  - Wait 1-2 hours and run again, or ask the KHIS team to run the analytics job.\n",
+    "  - Check: open KHIS > Data Visualizer and load any chart; if it fails there too, it is a KHIS problem.\n",
+    "  - After one good run the script keeps a copy (", an_cache_file, ") and uses it automatically when this happens again.",
+    call. = FALSE)
+  stop("KHIS returned no reporting data for ", mlab(tail(months, 1)), " \u2013 ", mlab(months[1]),
+       if (length(pull_errors)) paste0("\nFirst KHIS error: ", pull_errors[1]) else "", call. = FALSE)
+}
 
 sum_na <- function(x) if (all(is.na(x))) NA_real_ else sum(x, na.rm = TRUE)
 nv     <- function(v) unname(as.numeric(v))          # NA -> null in the browser
@@ -822,14 +903,23 @@ if (add_delivery) {
 if (add_delivery) {
   message("Pulling service delivery data (", nrow(del_cat), " data elements) ...")
   chunks <- split(unique(del_cat$uid), ceiling(seq_along(unique(del_cat$uid)) / 20))
-  del_raw <- map_dfr(chunks, function(ids) {
-    res <- tryCatch(dhis_get("analytics.json", list(
+  pull_del <- function(ids) {
+    res <- dhis_get("analytics.json", list(
       dimension = c(paste0("dx:", paste(ids, collapse = ";")),
                     paste0("pe:", paste(months, collapse = ";")), ou_dim),
-      skipMeta = "true")), error = function(e) { warning(conditionMessage(e)); NULL })
-    if (is.null(res) || !length(res$rows)) return(NULL)
+      skipMeta = "true"))
+    if (!length(res$rows)) return(NULL)
     df <- as.data.frame(res$rows, stringsAsFactors = FALSE); names(df) <- res$headers$name
     tibble(uid = df$dx, pe = df$pe, ou_uid = df$ou, value = as.numeric(df$value))
+  }
+  del_raw <- map_dfr(chunks, function(ids) {
+    tryCatch(pull_del(ids), error = function(e) {
+      # KHIS refused the batch (e.g. HTTP 409): ask for each item alone and skip the refused ones
+      if (analytics_down) { message("  ! skipped a batch: KHIS analytics not available"); return(NULL) }
+      bind_rows(lapply(ids, function(id) tryCatch(pull_del(id), error = function(e2) {
+        message("  ! skipped ", paste(del_cat$variable[del_cat$uid == id], collapse = " / "), ": ",
+                gsub("\\s+", " ", conditionMessage(e2))); NULL })))
+    })
   })
   if (!nrow(del_raw)) del_raw <- tibble(uid = character(), pe = character(), ou_uid = character(), value = numeric())
   del_raw <- map_ou(del_raw)
@@ -939,6 +1029,13 @@ if (add_delivery) {
   cat("\nService delivery loaded:", length(areas), "programme areas,", nrow(del_cat), "variables.\n")
 }
 
+# save the KHIS analytics answers for next time (used only if KHIS analytics is down)
+if (!used_cache) try(saveRDS(as.list(.an_cache), an_cache_file), silent = TRUE)
+data_note <- if (used_cache) paste0("KHIS analytics unavailable: data saved on ",
+                                    format(file.mtime(an_cache_file), "%d %b %Y")) else ""
+if (used_cache) message("\n  ! KHIS analytics is down: the map uses the KHIS data saved on ",
+                        format(file.mtime(an_cache_file), "%d %b %Y %H:%M"), ". Run again later for fresh data.")
+
 # ---- 5c. VL AND EID (from the NASCOP VL and EID lab scripts) -------------------
 lab_js <- NULL; lab_wide <- NULL
 if (add_lab) {
@@ -948,6 +1045,117 @@ if (add_lab) {
                                                      full.names = TRUE, ignore.case = TRUE)))
     if (!length(f)) "" else f[which.max(file.mtime(f))]
   }
+  # --- facility -> lab pairs from the VL / EID line lists (for road distances) ----
+  nn <- function(x) gsub("[^a-z0-9]", "", tolower(x))
+  pick_col <- function(nm, force, pats) {
+    if (nzchar(force)) { h <- nm[nn(nm) == nn(force)]; if (length(h)) return(h[1]) }
+    for (p in pats) { h <- nm[grepl(p, nm, ignore.case = TRUE, perl = TRUE)]; if (length(h)) return(h[1]) }
+    NA_character_
+  }
+  pat_code <- c("^mfl.?code$", "^facility.?mfl.?code$", "^mfl.?no", "^mfl$", "^facility.?code$", "^site.?code$", "^facility.?mfl", "mfl", "facility.?code")
+  pat_name <- c("^facility$", "^facility.?name$", "^health.?facility$", "^site.?name$", "^site$", "facility.?name",
+                "^facility(?!.*(code|id|type|level|own|mfl))")
+  pat_lab  <- c("lab.?tested.?in", "^lab$", "^lab.?name$", "^testing.?lab$", "^testing.?lab.?name$", "^lab.?desc", "testing.?lab(?!.*(no|num|id$|date))",
+                "^lab(?!.*(no$|num|_id$|date|code|result|ref|serial|batch|order))", "lab.?name")
+  pairs_from_df <- function(df, test) {
+    nm <- names(df)
+    cc <- pick_col(nm, col_facility_code, pat_code); cn <- pick_col(nm, col_facility_name, pat_name)
+    cl <- pick_col(nm, col_lab, pat_lab)
+    if (is.na(cl) || (is.na(cc) && is.na(cn))) return(NULL)
+    d <- tibble(fac_code = if (is.na(cc)) NA_character_ else trimws(as.character(df[[cc]])),
+                fac_name = if (is.na(cn)) NA_character_ else trimws(as.character(df[[cn]])),
+                lab = trimws(as.character(df[[cl]])))
+    d <- count(filter(d, !is.na(lab), lab != ""), fac_code, fac_name, lab, name = "samples")
+    if (!nrow(d)) return(NULL)
+    attr(d, "cols") <- paste0("facility code = ", cc, ", facility = ", cn, ", lab = ", cl)
+    mutate(d, test = test, .before = 1)
+  }
+  read_any <- function(f) {
+    if (grepl("\\.rds$", f, ignore.case = TRUE)) readRDS(f)
+    else if (grepl("\\.xlsx?$", f, ignore.case = TRUE)) as.data.frame(readxl::read_excel(f, guess_max = 5000))
+    else read.csv(f, stringsAsFactors = FALSE, check.names = FALSE)
+  }
+  pat_id <- "^(sample|specimen|lab).?(id|no|number|code)$|^barcode$|^patient.?(id|ccc)|^ccc|^hei.?(id|no|number)"
+  has_lab_col <- function(nm) any(nn(nm) == nn(col_lab))
+  # header row of a csv / Excel sheet (looks in the first 10 rows for the lab column)
+  find_tables <- function(f) {
+    out <- list()
+    if (grepl("\\.csv$", f, ignore.case = TRUE)) {
+      h <- tryCatch(read.csv(f, nrows = 10, header = FALSE, stringsAsFactors = FALSE, check.names = FALSE),
+                    error = function(e) NULL)
+      if (!is.null(h)) for (r in seq_len(nrow(h))) if (has_lab_col(unlist(h[r, ]))) {
+        out[[1]] <- list(file = f, sheet = NA, skip = r - 1); break }
+    } else {
+      sh <- tryCatch(readxl::excel_sheets(f), error = function(e) character(0))
+      for (s0 in sh) {
+        h <- tryCatch(suppressMessages(readxl::read_excel(f, sheet = s0, n_max = 10, col_names = FALSE)), error = function(e) NULL)
+        if (!is.null(h)) for (r in seq_len(nrow(h))) if (has_lab_col(unlist(h[r, ]))) {
+          out[[length(out) + 1]] <- list(file = f, sheet = s0, skip = r - 1); break }
+      }
+    }
+    out
+  }
+  read_table <- function(t) {
+    if (is.na(t$sheet)) read.csv(t$file, skip = t$skip, stringsAsFactors = FALSE, check.names = FALSE, colClasses = "character")
+    else as.data.frame(suppressMessages(readxl::read_excel(t$file, sheet = t$sheet, skip = t$skip, col_types = "text")))
+  }
+  scan_lab_files <- function(dirs, test) {
+    dirs <- unique(path.expand(dirs[!is.na(dirs) & nzchar(dirs)])); dirs <- dirs[dir.exists(dirs)]
+    if (!length(dirs)) return(NULL)
+    fs <- unique(unlist(lapply(dirs, function(d) list.files(d, "\\.(csv|xlsx|xls)$", recursive = TRUE,
+                                                            full.names = TRUE, ignore.case = TRUE))))
+    fs <- fs[!grepl("^~\\$|indicators|_located|cache|khis_facilities|lab_sites|KHIS_HIV_Map", basename(fs), ignore.case = TRUE)]
+    is_eid <- grepl("eid|hei|pcr|infant", fs, ignore.case = TRUE)
+    fs <- if (test == "EID") fs[is_eid] else fs[!is_eid]
+    fs <- head(fs[order(file.mtime(fs), decreasing = TRUE)], 60)
+    tabs <- unlist(lapply(fs, find_tables), recursive = FALSE)
+    if (!length(tabs)) return(NULL)
+    parts <- lapply(tabs, function(t) {
+      df <- tryCatch(read_table(t), error = function(e) NULL); if (is.null(df) || !nrow(df)) return(NULL)
+      nm <- names(df)
+      cc <- pick_col(nm, col_facility_code, pat_code); cn <- pick_col(nm, col_facility_name, pat_name)
+      cl <- pick_col(nm, col_lab, pat_lab); ci <- nm[grepl(pat_id, nm, ignore.case = TRUE)][1]
+      if (is.na(cl) || (is.na(cc) && is.na(cn))) return(NULL)
+      message("    ", basename(t$file), if (!is.na(t$sheet)) paste0(" [", t$sheet, "]"), ": ", nrow(df), " rows")
+      tibble(fac_code = if (is.na(cc)) NA_character_ else trimws(df[[cc]]),
+             fac_name = if (is.na(cn)) NA_character_ else trimws(df[[cn]]),
+             lab = trimws(df[[cl]]), sid = if (is.na(ci)) NA_character_ else trimws(df[[ci]]))
+    })
+    d <- bind_rows(parts); if (!nrow(d)) return(NULL)
+    if (any(!is.na(d$sid))) d <- bind_rows(distinct(filter(d, !is.na(sid)), sid, lab, .keep_all = TRUE), filter(d, is.na(sid)))
+    d <- count(filter(d, !is.na(lab), lab != ""), fac_code, fac_name, lab, name = "samples")
+    attr(d, "cols") <- paste0("lab = ", col_lab); mutate(d, test = test, .before = 1)
+  }
+  grab_pairs <- function(env, test, file = "", dirs = character(0)) {
+    if (nzchar(file) && file.exists(file)) {
+      p <- tryCatch(pairs_from_df(read_any(file), test), error = function(e) NULL)
+      if (!is.null(p)) { message("  ", test, " facility-lab pairs from ", file, " (", attr(p, "cols"), ")"); return(p) }
+    }
+    best <- NULL; best_sc <- 0; best_nm <- ""
+    if (!is.null(env)) for (o in ls(env, all.names = TRUE)) {
+      x <- get(o, envir = env)
+      if (!is.data.frame(x) || !nrow(x)) next
+      sc <- nrow(x) + if (has_lab_col(names(x))) 1e12 else 0        # prefer tables with "Lab Tested In"
+      if (sc <= best_sc) next
+      p <- tryCatch(pairs_from_df(x, test), error = function(e) NULL)
+      if (!is.null(p)) { best <- p; best_sc <- sc; best_nm <- o }
+    }
+    if (!is.null(best) && best_sc >= 1e12) {
+      message("  ", test, " facility-lab pairs from `", best_nm, "` in the ", test, " script (", attr(best, "cols"), ")")
+      return(best)
+    }
+    # not in the script's workspace: read the line-list files that have the "Lab Tested In" column
+    message("  ", test, ": looking for line lists with the column '", col_lab, "' in ", paste(unique(dirs), collapse = " | "))
+    p <- tryCatch(scan_lab_files(dirs, test), error = function(e) { message("  ! ", conditionMessage(e)); NULL })
+    if (!is.null(p)) { message("  ", test, " facility-lab pairs from the line-list files (", nrow(p), " facility-lab pairs)"); return(p) }
+    if (!is.null(best)) { message("  ", test, " facility-lab pairs from `", best_nm, "` (", attr(best, "cols"), ")"); return(best) }
+    message("  ! ", test, ": no data with a '", col_lab, "' column found: set ", tolower(test),
+            "_linelist_file in the settings (the VL/EID line list).")
+    NULL
+  }
+  vl_dirs  <- grep("cquin|viral|vl", lab_search, value = TRUE, ignore.case = TRUE)
+  eid_dirs <- grep("eid", lab_search, value = TRUE, ignore.case = TRUE)
+  vl_pairs <- NULL; eid_pairs <- NULL
   # --- run the VL and EID analyses now (each in its own workspace) -----------
   if (run_lab_scripts) {
     if (!nzchar(vl_ta_script)) vl_ta_script <- find_newest("^county_ta_workbook.*\\.R$")
@@ -969,8 +1177,9 @@ if (add_lab) {
         write.csv(do.call(rbind, Filter(Negate(is.null), vl_rows)), vl_file, row.names = FALSE)
         message("  VL county indicators written: ", vl_file)
       } else if (ok) message("  ! VL analysis ran but did not create IND / grp_levels / period_lab / data_dir.")
+      if (ok && calc_distance) vl_pairs <- grab_pairs(ev, "VL", vl_linelist_file, c(ev$data_dir, vl_dirs))
       rm(ev); invisible(gc())
-    } else message("VL analysis script not found (county_ta_workbook_baseR*.R) — using the last vl_county_indicators.csv if any.")
+    } else message("VL analysis script not found (county_ta_workbook_baseR*.R) \u2014 using the last vl_county_indicators.csv if any.")
     if (nzchar(eid_script) && file.exists(eid_script)) {
       message("Running EID analysis: ", eid_script, " (indicators only, no decks) ...")
       el <- readLines(eid_script, warn = FALSE, encoding = "UTF-8")
@@ -984,9 +1193,12 @@ if (add_lab) {
         if (!nzchar(eid_period) && exists("per_lab", envir = ee, inherits = FALSE)) eid_period <- ee$per_lab
         message("  EID county indicators: ", eid_file)
       }
+      if (ok && calc_distance) eid_pairs <- grab_pairs(ee, "EID", eid_linelist_file, c(ee$data_dir, eid_dirs))
       rm(ee); invisible(gc())
-    } else message("EID script not found (eid_county_decks_baseR*.R) — using the last eid_county_indicators.csv if any.")
+    } else message("EID script not found (eid_county_decks_baseR*.R) \u2014 using the last eid_county_indicators.csv if any.")
   }
+  if (calc_distance && is.null(vl_pairs))  vl_pairs  <- grab_pairs(NULL, "VL",  vl_linelist_file, vl_dirs)
+  if (calc_distance && is.null(eid_pairs)) eid_pairs <- grab_pairs(NULL, "EID", eid_linelist_file, eid_dirs)
   if (!nzchar(vl_file) || !file.exists(vl_file))  vl_file  <- find_newest("^vl_county_indicators.*\\.csv$")
   if (!nzchar(eid_file) || !file.exists(eid_file)) eid_file <- find_newest("^eid_county_indicators.*\\.csv$")
   shp_key <- nkey(shp$ou_name)
@@ -1032,7 +1244,7 @@ if (add_lab) {
     })
     for (r in seq_len(nrow(vl_cat))) wide_cols[[paste0("VL: ", vl_cat$label[r])]] <- items[[r]]$values
     vl_per <- if ("Period" %in% names(vl)) vl$Period[1] else ""
-    groups[[length(groups) + 1]] <- list(label = "Viral load", period = vl_per, items = items,
+    groups[[length(groups) + 1]] <- list(label = "Viral load", svc = "vl", period = vl_per, items = items,
       source = "NASCOP VL lab database; KHIS MOH 731",
       note = "Suppressed = VL <200 copies/mL (National ART guidelines 2025); latest valid result per client.")
     cat("VL indicators loaded from", vl_file, "(", nrow(vl_cat), "indicators )\n")
@@ -1066,7 +1278,7 @@ if (add_lab) {
     ep <- if (nzchar(eid_period)) eid_period else {
       x <- sub("^EID_Decks_", "", basename(dirname(eid_file)))
       x <- gsub("([A-Za-z])-([A-Za-z])", "\\1 - \\2", x); gsub("([A-Za-z])([0-9]{4})", "\\1 \\2", x) }
-    groups[[length(groups) + 1]] <- list(label = "Early infant diagnosis (EID)", period = ep, items = e_items,
+    groups[[length(groups) + 1]] <- list(label = "Early infant diagnosis (EID)", svc = "eid", period = ep, items = e_items,
       source = "NASCOP EID lab database; NSDCC estimates",
       note = "Coverage = HEI with a 1st PCR \u00F7 PMTCT need; each infant counted once.")
     cat("EID indicators loaded from", eid_file, "\n")
@@ -1075,6 +1287,335 @@ if (add_lab) {
   if (length(groups)) {
     lab_js <- list(groups = groups)
     lab_wide <- as_tibble(c(list(County = shp$ou_name), wide_cols), .name_repair = "minimal")
+  }
+}
+
+# ---- 5d. VL / EID TESTING SITES (conventional labs and POC) -------------------
+# KHIS health facilities with coordinates (cached for 30 days)
+get_fac <- function() {
+  fac <- NULL
+  if (file.exists(khis_fac_cache) && difftime(Sys.time(), file.mtime(khis_fac_cache), units = "days") < 30)
+    fac <- read.csv(khis_fac_cache, stringsAsFactors = FALSE, colClasses = c(code = "character"))
+  if (is.null(fac) || !nrow(fac)) {
+    r <- tryCatch(dhis_get("organisationUnits", list(level = facility_level, fields = "id,name,code,geometry",
+                                                     paging = "false"), simplify = FALSE)$organisationUnits,
+                  error = function(e) { message("  ! could not read facilities from KHIS: ", conditionMessage(e)); list() })
+    r <- Filter(function(o) !is.null(o$geometry) && identical(o$geometry$type, "Point"), r)
+    fac <- data.frame(id = vapply(r, function(o) o$id, ""), name = vapply(r, function(o) o$name %||% "", ""),
+                      code = vapply(r, function(o) as.character(o$code %||% NA), ""),
+                      lon = vapply(r, function(o) as.numeric(unlist(o$geometry$coordinates)[1]), 0),
+                      lat = vapply(r, function(o) as.numeric(unlist(o$geometry$coordinates)[2]), 0),
+                      stringsAsFactors = FALSE)
+    fac <- fac[fac$lat > -5.5 & fac$lat < 5.5 & fac$lon > 33 & fac$lon < 42.5, ]   # inside Kenya
+    if (nrow(fac)) write.csv(fac, khis_fac_cache, row.names = FALSE)
+  }
+  fac
+}
+sites_js <- NULL; sites_out <- NULL
+if (add_lab && show_lab_sites) {
+  if (!file.exists(lab_sites_file)) {
+    default_sites <- tribble(
+      ~site,                                ~type,          ~services, ~county,     ~mfl_code, ~khis_search,                    ~lat, ~lon,
+      "AMPATH Care Lab, Eldoret",           "Conventional", "VL;EID",  "Uasin Gishu", NA,     "Moi Teaching",                  NA,   NA,
+      "BOMU LAB",                           "Conventional", "VL;EID",  "Mombasa",   NA,        "Bomu",                          NA,   NA,
+      "BUSIA CRH LAB",                      "Conventional", "VL;EID",  "Busia",     NA,        "Busia County Referral",         NA,   NA,
+      "Coast PGH Lab",                      "Conventional", "VL;EID",  "Mombasa",   NA,        "Coast General",                 NA,   NA,
+      "Edarp Nairobi",                      "Conventional", "VL;EID",  "Nairobi",   NA,        "Edarp",                         NA,   NA,
+      "KEMRI CDC HIV/R Lab, Kisumu",        "Conventional", "VL;EID",  "Kisumu",    NA,        "KEMRI",                         NA,   NA,
+      "KEMRI,Alupe HIV Lab",                "Conventional", "VL;EID",  "Busia",     NA,        "Alupe",                         NA,   NA,
+      "KEMRI,Nairobi HIV Lab",              "Conventional", "VL;EID",  "Nairobi",   NA,        "KEMRI",                         NA,   NA,
+      "KEMRI/Walter Reed CRC Lab, Kericho", "Conventional", "VL;EID",  "Kericho",   NA,        "Kericho County Referral",       NA,   NA,
+      "KNH Nairobi",                        "Conventional", "VL;EID",  "Nairobi",   NA,        "Kenyatta National Hospital",    NA,   NA,
+      "KISUMU CRH LAB",                     "Conventional", "VL;EID",  "Kisumu",    NA,        "Kisumu County Referral",        NA,   NA,
+      "KU Teaching and Referral Hospital",  "Conventional", "VL;EID",  "Kiambu",    NA,        "Kenyatta University",           NA,   NA,
+      "MIGORI COUNTY REFERRAL HOSPITAL LAB","Conventional", "VL;EID",  "Migori",    NA,        "Migori County Referral",        NA,   NA,
+      "NHRL Nairobi",                       "Conventional", "VL;EID",  "Nairobi",   NA,        "National Public Health",        NA,   NA,
+      "Nyumbani Diagnostic Lab",            "Conventional", "VL;EID",  "Nairobi",   NA,        "Nyumbani",                      NA,   NA)
+    write.csv(default_sites, lab_sites_file, row.names = FALSE, na = "")
+    message("Created ", normalizePath(lab_sites_file), " with the 15 conventional labs \u2014 add POC sites to it.")
+  }
+  sites <- read.csv(lab_sites_file, stringsAsFactors = FALSE, na.strings = c("", "NA"), check.names = FALSE)
+  for (cc in c("site", "type", "services", "county", "mfl_code", "khis_search", "lat", "lon"))
+    if (!cc %in% names(sites)) sites[[cc]] <- NA
+  sites$lat <- suppressWarnings(as.numeric(sites$lat)); sites$lon <- suppressWarnings(as.numeric(sites$lon))
+  # --- labs found in the VL / EID data: link to the conventional labs, every other lab = POC site ---
+  lab_alias <- c(   # checked in this order
+    "KEMRI CDC HIV/R Lab, Kisumu" = "cdc|kisian|hiv.?/?r\\b",
+    "KEMRI,Alupe HIV Lab"         = "alupe",
+    "KEMRI/Walter Reed CRC Lab, Kericho" = "walter|wrp|kericho",
+    "AMPATH Care Lab, Eldoret"    = "ampath|moi.?teach|mtrh|eldoret",
+    "Coast PGH Lab"               = "coast|cpgh|\\bpgh",
+    "BOMU LAB"                    = "bomu",
+    "BUSIA CRH LAB"               = "busia",
+    "Edarp Nairobi"               = "edarp",
+    "KNH Nairobi"                 = "\\bknh\\b|kenyatta.?national",
+    "KISUMU CRH LAB"              = "kisumu.?(crh|county)|jootrh|russia",
+    "KU Teaching and Referral Hospital" = "kenyatta.?univ|kutrh|^ku\\b",
+    "MIGORI COUNTY REFERRAL HOSPITAL LAB" = "migori",
+    "NHRL Nairobi"                = "nhrl|national.?(hiv|public)",
+    "Nyumbani Diagnostic Lab"     = "nyumbani",
+    "KEMRI,Nairobi HIV Lab"       = "kemri")
+  onsite_pat <- "^(poc|point.?of.?care|on.?site|gene.?xpert|m.?pima|pima|facility)$"
+  k2 <- function(x) gsub("[^a-z0-9]", "", tolower(x))      # exact name key (keeps numbers)
+  lab_to_site <- function(x) {
+    x <- as.character(x)
+    if (length(lab_code_map) && x %in% names(lab_code_map)) x <- unname(lab_code_map[x])
+    k <- match(nkey(x), nkey(sites$site)); if (!is.na(k)) return(sites$site[k])
+    for (s in names(lab_alias)) if (grepl(lab_alias[[s]], x, ignore.case = TRUE, perl = TRUE)) return(s)
+    if (grepl(onsite_pat, trimws(x), ignore.case = TRUE)) return("(tested at the facility)")
+    x                                   # a POC site named in the data
+  }
+  for (cc in c("site", "type", "services", "county", "mfl_code", "khis_search")) sites[[cc]] <- as.character(sites[[cc]])
+  all_pairs <- if (exists("vl_pairs")) bind_rows(vl_pairs, eid_pairs) else tibble()
+  if (nrow(all_pairs)) {
+    labs_num <- unique(all_pairs$lab[grepl("^[0-9]+$", all_pairs$lab)])
+    if (length(labs_num) && !all(labs_num %in% names(lab_code_map))) {
+      message("  ! The lab column holds numbers: fill lab_code_map in the settings, e.g. lab_code_map <- c(",
+              paste0('"', head(sort(labs_num), 6), '" = "..."', collapse = ", "), ")")
+      print(as.data.frame(count(filter(all_pairs, lab %in% labs_num), test, lab, wt = samples, name = "samples")))
+    }
+    all_pairs$site <- vapply(all_pairs$lab, lab_to_site, "", USE.NAMES = FALSE)
+    new_labs <- all_pairs |> filter(site != "(tested at the facility)", !site %in% sites$site,
+                                    !grepl("^[0-9]+$", site)) |>
+      group_by(site) |>
+      summarise(services = paste(sort(unique(toupper(test))), collapse = ";"),
+                .groups = "drop")
+    # a POC lab that is itself a facility in the data: take its MFL code from the data
+    new_labs$mfl_code <- all_pairs$fac_code[match(k2(new_labs$site), k2(all_pairs$fac_name))]
+    if (nrow(new_labs)) {
+      sites <- bind_rows(sites, tibble(site = new_labs$site, type = "POC", services = new_labs$services, county = NA,
+                                       mfl_code = new_labs$mfl_code, khis_search = new_labs$site, lat = NA_real_, lon = NA_real_))
+      message("  ", nrow(new_labs), " more testing site(s) found in the VL/EID data (shown as POC).")
+    }
+    lab_tab <- all_pairs |> group_by(lab, site) |> summarise(tests = paste(sort(unique(test)), collapse = ";"),
+                                                             samples = sum(samples), .groups = "drop") |> arrange(desc(samples))
+    cat("\nLAB TESTED IN (from the VL/EID data):\n")
+    cat(sprintf("  %-40s %-8s %8s  -> %s\n", substr(lab_tab$lab, 1, 40), lab_tab$tests, format(lab_tab$samples, big.mark = ","),
+                ifelse(lab_tab$site == "(tested at the facility)", "POC at the facility itself (0 km)",
+                       ifelse(nkey(lab_tab$site) %in% nkey(conventional_labs), paste("Conventional:", lab_tab$site), "POC site"))), sep = "")
+    # services offered = what the file says + what the data show
+    for (t in c("VL", "EID")) {
+      has <- unique(all_pairs$site[toupper(all_pairs$test) == t])
+      add <- sites$site %in% has & !grepl(t, coalesce(sites$services, ""), ignore.case = TRUE)
+      sites$services[add] <- ifelse(is.na(sites$services[add]), t, paste0(sites$services[add], ";", t))
+    }
+  }
+  # Rule (NASCOP): only the 15 labs in conventional_labs are conventional; every other site is POC
+  sites$type <- ifelse(nkey(sites$site) %in% nkey(conventional_labs), "Conventional", "POC")
+  sites$khis_facility <- NA_character_; sites$located_by <- ifelse(!is.na(sites$lat) & !is.na(sites$lon), "lat/lon in file", NA)
+  ou_fields <- "id,name,code,geometry,ancestors[name,level]"
+  pick_point <- function(ous, cty) {
+    ous <- Filter(function(o) !is.null(o$geometry) && identical(o$geometry$type, "Point"), ous)
+    if (!length(ous)) return(NULL)
+    if (!is.na(cty)) {
+      inc <- vapply(ous, function(o) any(vapply(o$ancestors %||% list(), function(a) nkey(a$name) == nkey(cty), logical(1))), logical(1))
+      if (any(inc)) ous <- ous[inc]
+    }
+    ous[[1]]
+  }
+  fac <- get_fac()
+  k2 <- function(x) gsub("[^a-z0-9]", "", tolower(x))
+  fk  <- k2(fac$name); fk_once <- !(duplicated(fk) | duplicated(fk, fromLast = TRUE))
+  strip <- function(x) k2(gsub("\\b(lab|laboratory|poc|poct|hiv|vl|eid|testing|site|centre|center)\\b", "", x, ignore.case = TRUE))
+  for (i in which(is.na(sites$lat) | is.na(sites$lon))) {      # 1) KHIS facility list: MFL code, then exact name
+    j <- if (!is.na(sites$mfl_code[i])) match(trimws(sites$mfl_code[i]), fac$code) else NA
+    how <- "KHIS (MFL code)"
+    if (is.na(j)) { j <- which(fk == k2(sites$site[i]) & fk_once)[1]; how <- "KHIS (same name)" }
+    if (is.na(j) && sites$type[i] == "POC") { j <- which(strip(fac$name) == strip(sites$site[i]) & fk_once)[1]; how <- "KHIS (name match: check!)" }
+    if (!is.na(j)) { sites$lon[i] <- fac$lon[j]; sites$lat[i] <- fac$lat[j]; sites$khis_facility[i] <- fac$name[j]
+                     sites$mfl_code[i] <- coalesce(sites$mfl_code[i], fac$code[j]); sites$located_by[i] <- how }
+  }
+  for (i in which(is.na(sites$lat) | is.na(sites$lon))) {      # 2) KHIS search
+    hit <- NULL; how <- NA
+    if (!is.na(sites$mfl_code[i])) {
+      r <- tryCatch(dhis_get("organisationUnits", list(filter = paste0("code:eq:", trimws(sites$mfl_code[i])),
+                                                       fields = ou_fields, paging = "false"), simplify = FALSE)$organisationUnits,
+                    error = function(e) NULL)
+      hit <- pick_point(r, sites$county[i]); if (!is.null(hit)) how <- "KHIS (MFL code)"
+    }
+    if (is.null(hit) && !is.na(sites$khis_search[i])) {
+      r <- tryCatch(dhis_get("organisationUnits", list(filter = c(paste0("name:ilike:", sites$khis_search[i]), "level:ge:4"),
+                                                       fields = ou_fields, paging = "false"), simplify = FALSE)$organisationUnits,
+                    error = function(e) NULL)
+      hit <- pick_point(r, sites$county[i]); if (!is.null(hit)) how <- "KHIS (name search: check!)"
+    }
+    if (!is.null(hit)) {
+      xy <- unlist(hit$geometry$coordinates)
+      sites$lon[i] <- as.numeric(xy[1]); sites$lat[i] <- as.numeric(xy[2])
+      sites$khis_facility[i] <- hit$name; sites$located_by[i] <- how
+      if (is.na(sites$county[i])) {
+        a2 <- Filter(function(a) identical(as.integer(a$level), 2L), hit$ancestors %||% list())
+        if (length(a2)) sites$county[i] <- sub("\\s*County$", "", a2[[1]]$name)
+      }
+    }
+  }
+  cat("\nTESTING SITES (", sum(sites$type == "Conventional"), "conventional,", sum(sites$type == "POC"), "POC ):\n")
+  cat(sprintf("  %-38s %-12s %-8s -> %s\n", substr(sites$site, 1, 38), sites$type, sites$services,
+              ifelse(is.na(sites$lat), "NOT LOCATED (add mfl_code or lat/lon in lab_sites.csv)",
+                     paste0(coalesce(sites$khis_facility, "lat/lon in file"), "  [", sites$located_by, "]"))), sep = "")
+  sites_out <- sites
+  write.csv(sites, sub("\\.csv$", "_located.csv", lab_sites_file), row.names = FALSE, na = "")
+  ok_s <- which(!is.na(sites$lat) & !is.na(sites$lon))
+  if (length(ok_s)) sites_js <- lapply(ok_s, function(i) list(
+    name = sites$site[i], type = sites$type[i],
+    vl  = grepl("VL", sites$services[i] %||% "VL;EID", ignore.case = TRUE) || is.na(sites$services[i]),
+    eid = grepl("EID", sites$services[i] %||% "VL;EID", ignore.case = TRUE) || is.na(sites$services[i]),
+    county = sites$county[i] %||% "", facility = sites$khis_facility[i] %||% "",
+    lat = sites$lat[i], lon = sites$lon[i]))
+}
+
+# ---- 5e. ROAD DISTANCE: HEALTH FACILITY -> TESTING LAB (VL and EID) -----------------
+dist_pairs <- NULL; dist_summary <- NULL; main <- NULL
+# county of each facility = the map shape it falls in
+inside <- function(lon, lat) {
+  o <- suppressMessages(sf::sf_use_s2(FALSE)); on.exit(suppressMessages(sf::sf_use_s2(o)))
+  out <- rep(NA_integer_, length(lon)); okp <- which(!is.na(lon) & !is.na(lat))
+  if (length(okp)) {
+    pts <- st_as_sf(data.frame(lon = lon[okp], lat = lat[okp]), coords = c("lon", "lat"), crs = 4326)
+    hit <- suppressMessages(st_intersects(pts, st_transform(shp, 4326)))
+    out[okp] <- vapply(hit, function(h) if (length(h)) h[1] else NA_integer_, 1L)
+  }
+  out
+}
+if (add_lab && show_lab_sites && calc_distance && exists("all_pairs") && nrow(all_pairs)) {
+  message("\nRoad distances from health facilities to testing labs ...")
+  fac <- get_fac()
+  message("  KHIS facilities with coordinates: ", nrow(fac))
+  # b) link every facility in the data to KHIS (MFL code first, then exact name)
+  fk <- nkey(fac$name); fk_u <- fk[!duplicated(fk) & !duplicated(fk, fromLast = TRUE)]
+  ia <- match(all_pairs$fac_code, fac$code)
+  ib <- match(nkey(all_pairs$fac_name), fk); ib[!nkey(all_pairs$fac_name) %in% fk_u] <- NA
+  i_f <- ifelse(is.na(ia), ib, ia)
+  all_pairs$fac_lon <- fac$lon[i_f]; all_pairs$fac_lat <- fac$lat[i_f]
+  all_pairs$fac_khis <- fac$name[i_f]
+  all_pairs$fac_linked_by <- ifelse(!is.na(ia), "MFL code", ifelse(!is.na(ib), "name", NA))
+  # c) lab coordinates (testing sites located above); on-site POC = the facility itself
+  si <- match(all_pairs$site, sites$site)
+  all_pairs$lab_type <- ifelse(all_pairs$site == "(tested at the facility)", "POC", sites$type[si])
+  all_pairs$lab_lon <- ifelse(all_pairs$site == "(tested at the facility)", all_pairs$fac_lon, sites$lon[si])
+  all_pairs$lab_lat <- ifelse(all_pairs$site == "(tested at the facility)", all_pairs$fac_lat, sites$lat[si])
+  # d) road distance (OSRM table service), cached
+  ck <- function(a, b, c, d) sprintf("%.5f,%.5f>%.5f,%.5f", a, b, c, d)
+  cache <- if (file.exists(distance_cache)) read.csv(distance_cache, stringsAsFactors = FALSE) else
+    data.frame(key = character(), km = numeric(), minutes = numeric())
+  todo <- all_pairs |> filter(!is.na(fac_lon), !is.na(lab_lon)) |>
+    mutate(key = ck(fac_lon, fac_lat, lab_lon, lab_lat)) |> filter(!key %in% cache$key) |>
+    distinct(key, fac_lon, fac_lat, lab_lon, lab_lat)
+  if (nrow(todo)) {
+    message("  asking OSRM for ", nrow(todo), " road route(s) (", osrm_server, ") ...")
+    groups_ll <- split(todo, paste(todo$lab_lon, todo$lab_lat))
+    fails <- 0; done_ok <- 0
+    for (g in groups_ll) for (ch in split(g, ceiling(seq_len(nrow(g)) / 80))) {
+      if (fails >= 2 && done_ok == 0) break            # OSRM not reachable: stop asking
+      pts <- c(sprintf("%.6f,%.6f", ch$lab_lon[1], ch$lab_lat[1]), sprintf("%.6f,%.6f", ch$fac_lon, ch$fac_lat))
+      res <- tryCatch({
+        request(paste0(osrm_server, "/table/v1/driving/", paste(pts, collapse = ";"))) |>
+          req_url_query(sources = paste(seq_len(nrow(ch)), collapse = ";"), destinations = "0",
+                        annotations = "distance,duration") |>
+          req_retry(max_tries = 2, backoff = function(i) 3) |> req_timeout(60) |>
+          req_perform() |> resp_body_json(simplifyVector = FALSE)
+      }, error = function(e) NULL)
+      if (is.null(res) || !identical(res$code, "Ok")) { fails <- fails + 1; next }
+      km  <- vapply(res$distances, function(x) if (is.null(x[[1]])) NA_real_ else x[[1]] / 1000, 0)
+      mins <- vapply(res$durations, function(x) if (is.null(x[[1]])) NA_real_ else x[[1]] / 60, 0)
+      done_ok <- done_ok + 1
+      cache <- rbind(cache, data.frame(key = ch$key, km = km, minutes = mins))
+      write.csv(cache, distance_cache, row.names = FALSE)
+      Sys.sleep(1)                                     # be polite to the public OSRM server
+    }
+    if (fails) message("  ! ", if (done_ok == 0) "Could not reach the OSRM road-routing server" else paste(fails, "OSRM request(s) failed"),
+                       ": straight-line distance x 1.3 used instead (marked in the Excel; rerun to retry).")
+  }
+  hav <- function(lo1, la1, lo2, la2) { r <- pi / 180
+    2 * 6371 * asin(sqrt(sin((la2 - la1) * r / 2)^2 + cos(la1 * r) * cos(la2 * r) * sin((lo2 - lo1) * r / 2)^2)) }
+  all_pairs <- all_pairs |>
+    mutate(key = ifelse(is.na(fac_lon) | is.na(lab_lon), NA, ck(fac_lon, fac_lat, lab_lon, lab_lat))) |>
+    left_join(cache, by = "key") |>
+    mutate(straight_km = hav(fac_lon, fac_lat, lab_lon, lab_lat),
+           method = case_when(is.na(straight_km) ~ NA_character_, site == "(tested at the facility)" ~ "on site",
+                              !is.na(km) ~ "road (OSRM)", TRUE ~ "straight-line x 1.3"),
+           km = case_when(site == "(tested at the facility)" ~ 0, !is.na(km) ~ km, TRUE ~ straight_km * 1.3))
+  all_pairs$shape <- inside(all_pairs$fac_lon, all_pairs$fac_lat)
+  all_pairs$county <- shp$ou_name[all_pairs$shape]
+  dist_pairs <- all_pairs |> select(test, county, fac_code, fac_name, fac_khis, fac_linked_by, lab, site, lab_type,
+                                    samples, km, minutes, straight_km, method, shape) |>
+    mutate(across(c(km, minutes, straight_km), ~ round(.x, 1))) |> arrange(test, county, fac_name)
+  # e) one row per facility and test: the lab that tested most of its samples
+  main <- dist_pairs |> filter(!is.na(km)) |> group_by(test, fac_code, fac_name) |>
+    slice_max(samples, n = 1, with_ties = FALSE) |> ungroup()
+  wmed <- function(x, w) { o <- order(x); x <- x[o]; w <- w[o]; x[which(cumsum(w) >= sum(w) / 2)[1]] }
+  st5 <- function(d) summarise(d, Facilities = n(), Samples = sum(samples), `Median km` = median(km),
+                               `Mean km` = mean(km), `Min km` = min(km), `Max km` = max(km),
+                               `P25 km` = quantile(km, .25, names = FALSE), `P75 km` = quantile(km, .75, names = FALSE),
+                               `Median drive (min)` = median(minutes, na.rm = TRUE),
+                               `Sample-weighted median km` = wmed(km, samples),
+                               `Sample-weighted mean km` = weighted.mean(km, samples),
+                               `% facilities > far km` = 100 * mean(km > far_km), .groups = "drop")
+  dist_summary <- bind_rows(
+    st5(group_by(main, test)) |> mutate(Level = "National", Group = "All labs"),
+    st5(group_by(main, test, lab_type)) |> mutate(Level = "Lab type", Group = lab_type),
+    st5(group_by(main, test, site)) |> mutate(Level = "Testing lab", Group = site),
+    st5(group_by(filter(main, !is.na(county)), test, county)) |> mutate(Level = "County", Group = county)) |>
+    select(Test = test, Level, Group, everything(), -any_of(c("lab_type", "site", "county"))) |>
+    mutate(across(where(is.double), ~ round(.x, 1)))
+  names(dist_summary) <- sub("far km", paste(far_km, "km"), names(dist_summary))
+  cat("\nROAD DISTANCE, health facility -> testing lab (facility level, main lab per facility):\n")
+  print(as.data.frame(filter(dist_summary, Level %in% c("National", "Lab type"))[, c("Test", "Group", "Facilities",
+        "Median km", "Mean km", "Min km", "Max km")]), row.names = FALSE)
+  nl <- sum(is.na(all_pairs$fac_lon)); if (nl) message("  ! ", nl, " facility-lab pair(s) not linked to a KHIS facility ",
+                                                      "(no MFL code / name match): listed in the Excel sheet.")
+
+}
+# county indicators for the map: programme "Testing labs and distance" (lab markers show only here)
+if (add_lab && show_lab_sites && exists("sites") && any(!is.na(sites$lat))) {
+  if (is.null(main)) main <- tibble(test = character(), site = character(), km = numeric(), samples = numeric(), shape = integer())
+  nsh <- nrow(shp)
+  per_shape <- function(d, f) vapply(seq_len(nsh), function(j) { x <- d$km[d$shape %in% j]; if (length(x)) f(x) else NA_real_ }, 0)
+  site_shape <- inside(sites$lon, sites$lat)
+  cnt <- function(type, t) vapply(seq_len(nsh), function(j)
+    sum(site_shape %in% j & sites$type == type & grepl(t, coalesce(sites$services, "VL;EID"), ignore.case = TRUE)), 0)
+  ditem <- function(label, unit, vals, natv, svc) list(label = label, unit = unit, hi = FALSE, values = nv(vals),
+                                                         national = nv(natv), svc = svc)
+  d_items <- list(
+    list(label = "Conventional labs (VL/EID)", unit = "n", hi = TRUE, values = nv(cnt("Conventional", "VL|EID")),
+         national = sum(sites$type == "Conventional" & !is.na(sites$lat))),
+    list(label = "POC testing sites (VL/EID)", unit = "n", hi = TRUE, values = nv(cnt("POC", "VL|EID")),
+         national = sum(sites$type == "POC" & !is.na(sites$lat))))
+  for (t in intersect(c("VL", "EID"), unique(toupper(main$test)))) {
+    m <- main[toupper(main$test) == t, ]; s <- tolower(t)
+    d_items <- c(d_items, list(
+      list(label = paste0(t, ": facilities sending samples"), unit = "n", hi = TRUE,
+           values = nv(vapply(seq_len(nsh), function(j) sum(m$shape %in% j), 0)), national = nrow(m), svc = s),
+      ditem(paste0(t, ": median road distance to lab"),   "km", per_shape(m, median), median(m$km), s),
+      ditem(paste0(t, ": mean road distance to lab"),     "km", per_shape(m, mean),   mean(m$km), s),
+      ditem(paste0(t, ": shortest road distance to lab"), "km", per_shape(m, min),    min(m$km), s),
+      ditem(paste0(t, ": longest road distance to lab"),  "km", per_shape(m, max),    max(m$km), s),
+      ditem(paste0(t, ": facilities > ", far_km, " km from lab"), "%",
+            per_shape(m, function(x) 100 * mean(x > far_km)), 100 * mean(m$km > far_km), s)))
+  }
+  rng <- function(t) { m <- main[toupper(main$test) == t, ]; if (!nrow(m)) "" else
+    sprintf("%s: median %.0f km, mean %.0f km, range %.0f to %.0f km (%d facilities)", t, median(m$km), mean(m$km),
+            min(m$km), max(m$km), nrow(m)) }
+  dgrp <- list(label = "Testing labs and distance", sites = TRUE,
+               period = if (exists("vl_per")) vl_per else "",
+               items = d_items,
+               source = "NASCOP VL & EID lab data; KHIS facility coordinates; roads: OpenStreetMap (OSRM)",
+               note = if (nrow(main)) paste0("Road distance from each facility to its 'Lab Tested In' (the lab that tested most of its samples). ",
+                             paste(Filter(nzchar, c(rng("VL"), rng("EID"))), collapse = "; "), ".") else
+                      paste0("Distances not calculated: no VL/EID data with a '", col_lab, "' column was found."))
+  if (is.null(lab_js)) lab_js <- list(groups = list())
+  lab_js$groups[[length(lab_js$groups) + 1]] <- dgrp
+  dw <- setNames(lapply(d_items, function(it) it$values), paste0("Distance: ", vapply(d_items, function(it)
+    paste0(it$label, if (it$unit == "km") " (km)" else ""), "")))
+  lab_wide <- if (is.null(lab_wide)) as_tibble(c(list(County = shp$ou_name), dw), .name_repair = "minimal") else
+    bind_cols(lab_wide, as_tibble(dw, .name_repair = "minimal"))
+  # g) lab tooltips: facilities served and distances
+  if (!is.null(sites_js)) for (k in seq_along(sites_js)) {
+    for (t in c("VL", "EID")) {
+      m <- main[main$site == sites_js[[k]]$name & toupper(main$test) == t, ]
+      if (nrow(m)) sites_js[[k]][[paste0(tolower(t), "_txt")]] <- sprintf("%s: %d facilities, %s samples, median %.0f km (range %.0f to %.0f km)",
+        t, nrow(m), format(sum(m$samples), big.mark = ","), median(m$km), min(m$km), max(m$km))
+    }
   }
 }
 
@@ -1115,7 +1656,7 @@ js_data <- list(
   periods  = lapply(seq_along(periods), function(i)
     list(pe = periods[i], label = p_labels[i],
          short = if (periods[i] == "ALL") "All" else format(as.Date(paste0(periods[i], "01"), "%Y%m%d"), "%b"))),
-  v = js_v, nat = js_nat, del = del_js, lab = lab_js,
+  v = js_v, nat = js_nat, del = del_js, lab = lab_js, sites = sites_js,
   fy_n = if (exists("fy_n")) fy_n else n_months)
 
 # Header card: latest-month national reporting rate per service
@@ -1140,8 +1681,9 @@ title_html <- paste0(
   "<div class='kh-sub' style='margin-bottom:6px'>All services \u00B7 ", mlab(months[1]),
   " \u00B7 rate (actual/expected reports)</div>",
   "<table style='font-size:12px;border-collapse:collapse'>", header_rows, "</table>",
-  "<div style='font-size:10px;color:#999;margin-top:6px'>Source: KHIS (DHIS2) \u00B7 extracted ",
-  format(Sys.Date(), "%d %b %Y"), " \u00B7 Target ", rate_target, "%</div></div>")
+  "<div style='font-size:10px;color:#999;margin-top:6px'>Source: KHIS (DHIS2) \u00B7 ",
+  if (used_cache) paste0("<b style='color:#C0392B'>", data_note, "</b>") else paste0("extracted ", format(Sys.Date(), "%d %b %Y")),
+  " \u00B7 Target ", rate_target, "%</div></div>")
 
 map_css <- "
 .kh-card{background:rgba(255,255,255,.97);padding:10px 12px;border-radius:8px;
@@ -1182,6 +1724,12 @@ map_css <- "
 .kh-links a{color:#1F4E79;text-decoration:none;font-weight:600;padding:2px 8px;border-radius:12px;
   border:1px solid #c9d3df;margin:0 2px;background:#f4f7fb;display:inline-block}
 .kh-links a:hover{background:#1F4E79;color:#fff}
+.kh-site{background:none;border:none;display:flex;align-items:center;justify-content:center}
+.kh-site .conv{width:14px;height:14px;background:#1F4E79;border:2px solid #fff;transform:rotate(45deg);
+  box-shadow:0 0 3px rgba(0,0,0,.6);margin:0}
+.kh-site .poc{width:10px;height:10px;border-radius:50%;background:#E67E22;border:2px solid #fff;
+  box-shadow:0 0 3px rgba(0,0,0,.6);margin:2px}
+.kh-sym{display:inline-block;vertical-align:middle;margin-right:7px}
 .kh-tabs{display:flex;gap:0;margin:-2px 0 8px;border:1px solid #c9d3df;border-radius:6px;overflow:hidden}
 .kh-tabs button{flex:1;border:0;background:#f4f7fb;padding:6px 4px;font:700 12px 'Segoe UI',Arial;
   color:#1F4E79;cursor:pointer}
@@ -1203,6 +1751,7 @@ map_css <- "
 "
 
 map_js <- "
+
 function(el, x, D) {
   var map = this, ous = D.ous, names = D.names, NA_COL = '#D9D9D9', NM = D.n_months;
   if (map.attributionControl) map.attributionControl.setPrefix('Source: KHIS (DHIS2) \\u00B7 NASCOP');
@@ -1211,6 +1760,7 @@ function(el, x, D) {
   var HAS_DEL = !!(D.del && D.del.areas && D.del.areas.length);
   var HAS_LAB = !!(D.lab && D.lab.groups && D.lab.groups.length);
   var HAS_TABS = HAS_DEL || HAS_LAB;
+  var SITES = D.sites || [];
   var SC_COL = {Green: '#1E8E3E', Amber: '#C77700', Red: '#C0392B'};
   var st = {mode: 'rep', s: 0, m: 0, p: 0, ar: 0, vw: 0, f: 0, t: 0, lg: 0, li: 0}, ALL = D.periods.length - 1;
 
@@ -1223,7 +1773,8 @@ function(el, x, D) {
   function G() { return D.lab.groups[st.lg]; }
   function LI() { return G().items[st.li]; }
   function fmtU(v, u) { if (!ok(v)) return '\\u2013';
-    return u === '%' ? v.toFixed(1) + '%' : u === 'd' ? Math.round(v) + ' days' : Math.round(v).toLocaleString('en-US'); }
+    return u === '%' ? v.toFixed(1) + '%' : u === 'd' ? Math.round(v) + ' days' :
+      u === 'km' ? (v < 10 ? v.toFixed(1) : Math.round(v).toLocaleString('en-US')) + ' km' : Math.round(v).toLocaleString('en-US'); }
   function n0(v) { return ok(v) ? Math.round(v).toLocaleString('en-US') : '\\u2013'; }
   function fmtR(v, rate) { return !ok(v) ? '\\u2013' : (rate ? v.toFixed(1) + '%' : n0(v)); }
   function fmt(v) { return isLab() ? fmtU(v, LI().unit) : fmtR(v, isRate()); }
@@ -1373,13 +1924,45 @@ function(el, x, D) {
       '<div class=\"kh-note\" id=\"kh-note\"></div></div>' : '') +
     (HAS_LAB ? '<div id=\"kh-labf\" style=\"display:none\"><label>Programme</label><select id=\"kh-lg\">' +
       opt(D.lab.groups, 'label') + '</select><label>Indicator</label><select id=\"kh-li\"></select>' +
-      '<div class=\"kh-note\" id=\"kh-lnote\"></div></div>' : '') +
+      '<div class=\"kh-note\" id=\"kh-lnote\"></div>' +
+      (SITES.length ? '<label class=\"kh-chk\" style=\"text-transform:none;letter-spacing:0;font-weight:400\">' +
+        '<span id=\"kh-sitesw\"><input type=\"checkbox\" id=\"kh-sites\" checked> Show testing labs (conventional and POC)</span></label>' : '') +
+      '</div>' : '') +
     '<label class=\"kh-chk\" style=\"text-transform:none;letter-spacing:0;font-weight:400\">' +
     '<input type=\"checkbox\" id=\"kh-lab\" checked> Show ' + (D.area === 'County' ? 'county' : 'sub-county') + ' names</label>';
   var q = function(s) { return fBox.querySelector(s); };
   var sS = q('#kh-s'), sM = q('#kh-m'), sP = q('#kh-p'), bPrev = q('#kh-prev'), bNext = q('#kh-next'), cLab = q('#kh-lab');
   var sAr = q('#kh-ar'), sVw = q('#kh-vw'), sF = q('#kh-f'), sT = q('#kh-t'), note = q('#kh-note');
-  var sLg = q('#kh-lg'), sLi = q('#kh-li'), lnote = q('#kh-lnote');
+  var sLg = q('#kh-lg'), sLi = q('#kh-li'), lnote = q('#kh-lnote'), cSites = q('#kh-sites');
+
+  /* ---------- testing sites (conventional labs = blue diamonds, POC = orange dots) ---------- */
+  var siteLayer = L.layerGroup(), siteMk = [];
+  SITES.forEach(function(s0) {
+    var mk = L.marker([s0.lat, s0.lon], {zIndexOffset: s0.type === 'POC' ? 500 : 1000,
+      icon: L.divIcon({className: 'kh-site', html: '<div class=\"' + (s0.type === 'POC' ? 'poc' : 'conv') + '\"></div>', iconSize: [18, 18]})});
+    mk.bindTooltip('<b>' + s0.name + '</b><br>' + (s0.type === 'POC' ? 'Point-of-care (POC) site' : 'Conventional testing lab') +
+      '<br>Tests: ' + [s0.vl ? 'VL' : null, s0.eid ? 'EID' : null].filter(Boolean).join(' and ') +
+      (s0.county ? '<br>' + s0.county + ' County' : '') +
+      (s0.vl_txt ? '<br>' + s0.vl_txt : '') + (s0.eid_txt ? '<br>' + s0.eid_txt : '') +
+      (s0.facility ? '<br><span style=\"color:#777\">KHIS: ' + s0.facility + '</span>' : ''), {direction: 'top'});
+    siteMk.push({m: mk, s: s0});
+  });
+  /* lab markers only on the 'Testing labs and distance' programme, never over the other indicators */
+  function sitesGrp() { return isLab() && !!G().sites; }
+  function siteSvc() { return sitesGrp() && LI().svc ? LI().svc : null; }
+  function updateSites() {
+    siteLayer.clearLayers();
+    if (cSites) cSites.parentNode.parentNode.style.display = sitesGrp() ? '' : 'none';
+    var svc = siteSvc(), on = sitesGrp() && (!cSites || cSites.checked);
+    if (!on) { map.removeLayer(siteLayer); return; }
+    siteMk.forEach(function(o) { if (!svc || o.s[svc]) siteLayer.addLayer(o.m); });
+    siteLayer.addTo(map);
+  }
+  function siteCounts() {
+    var svc = siteSvc(), c = {conv: 0, poc: 0};
+    SITES.forEach(function(s0) { if (!svc || s0[svc]) { if (s0.type === 'POC') c.poc++; else c.conv++; } });
+    return c;
+  }
   function buildLabItems() { if (sLi) { sLi.innerHTML = opt(G().items, 'label'); if (st.li >= G().items.length) st.li = 0; } }
   function buildViews() { if (sVw) { sVw.innerHTML = opt(A().views, 'label'); if (st.vw >= A().views.length) st.vw = 0; } }
 
@@ -1388,7 +1971,7 @@ function(el, x, D) {
   function setSummary() {
     if (!sumEl) return;
     if (isLab()) {
-      var gg = G(), hh = '<div class=\"kh-h\">' + gg.label + ' \\u2014 National</div><div class=\"kh-sub\" style=\"margin-bottom:6px\">' +
+      var gg = G(), hh = '<div class=\"kh-h\">' + gg.label + ': National</div><div class=\"kh-sub\" style=\"margin-bottom:6px\">' +
         gg.period + '</div><table class=\"kh-art\">';
       gg.items.forEach(function(it, k) {
         hh += '<tr' + (k === st.li ? ' class=\"sel\"' : '') + '><td>' + it.label + '</td><td>' + fmtU(it.national, it.unit) + '</td></tr>';
@@ -1431,7 +2014,7 @@ function(el, x, D) {
   ous.forEach(function(id, j) {
     if (!ok(D.lat[j]) || !ok(D.lng[j])) { labMk.push(null); return; }
     var mk = L.marker([D.lat[j], D.lng[j]], {interactive: false, keyboard: false,
-      icon: L.divIcon({className: 'kh-lab', html: '', iconSize: [0, 0]})});
+      icon: L.divIcon({className: 'kh-lab', html: '', iconSize: [18, 18]})});
     mk.addTo(labLayer); labMk.push(mk);
   });
   function setLabels(v) {
@@ -1520,7 +2103,7 @@ function(el, x, D) {
     bPrev.disabled = (st.p === ALL || st.p >= NM - 1);
     bNext.disabled = (st.p === ALL || st.p <= 0);
     var v = curVals(), br = (isRate() || hasStatus()) ? [] : qbreaks(v);
-    setTitle(); setLabels(v); setSummary();
+    setTitle(); setLabels(v); setSummary(); updateSites();
 
     var ranked = v.map(function(val, j) { return {j: j, val: val}; }).filter(function(r) { return ok(r.val); })
                   .sort(function(a, b) { return b.val - a.val; });
@@ -1557,13 +2140,21 @@ function(el, x, D) {
       if (br.length === 1) h += '<div><i class=\"kh-sw\" style=\"background:' + D.ramp[D.ramp.length - 1] + '\"></i>' + fmt(br[0]) + '</div>';
     }
     h += '<div><i class=\"kh-sw\" style=\"background:' + NA_COL + '\"></i>No data' + (st.mode === 'rep' ? ' / not expected' : '') + '</div>';
+    if (sitesGrp() && SITES.length && (!cSites || cSites.checked)) {
+      var sc0 = siteCounts();
+      h += '<div style=\"margin-top:6px;border-top:1px solid #e3e8ee;padding-top:6px\"><b>Testing labs</b></div>' +
+           '<div><span class=\"kh-sym\" style=\"width:10px;height:10px;background:#1F4E79;transform:rotate(45deg);border:1px solid #fff;box-shadow:0 0 2px #000\"></span>' +
+           'Conventional lab (' + sc0.conv + ')</div>' +
+           '<div><span class=\"kh-sym\" style=\"width:9px;height:9px;border-radius:50%;background:#E67E22;border:1px solid #fff;box-shadow:0 0 2px #000\"></span>' +
+           'POC site (' + sc0.poc + ')</div>';
+    }
     lBox.innerHTML = h;
 
     /* trend + county list */
     if (isLab()) {
       var it = LI(), worstFirst = ranked.slice();
       if (it.hi) worstFirst.reverse();                       // lowest values are worst when higher is better
-      var tl = '<div class=\"kh-h\">' + (it.status ? 'Counties needing most support' : 'Highest 5 ' + data_area()) + '</div>' +
+      var tl = '<div class=\"kh-h\">' + (it.status ? 'Counties needing most support' : 'Highest 8 ' + data_area()) + '</div>' +
                '<div class=\"kh-sub\" style=\"margin-bottom:4px\">' + it.label + ' \\u00B7 ' + G().period + '</div><table class=\"kh-list\">';
       (it.status ? worstFirst : ranked).slice(0, 8).forEach(function(r) {
         var sc = it.status ? it.status[r.j] : null;
@@ -1615,6 +2206,7 @@ function(el, x, D) {
   if (HAS_TABS) fBox.querySelectorAll('.kh-tabs button').forEach(function(b) {
     b.addEventListener('click', function() { st.mode = b.getAttribute('data-mode'); render(); });
   });
+  if (cSites) cSites.addEventListener('change', function() { render(); });
   if (HAS_LAB) {
     sLg.addEventListener('change', function() { st.lg = +sLg.value; st.li = 0; buildLabItems(); render(); });
     sLi.addEventListener('change', function() { st.li = +sLi.value; render(); });
@@ -1865,6 +2457,22 @@ if (!is.null(lab_wide)) {
   setRowHeights(wb, "VL & EID", rows = 1, heights = 60)
   freezePane(wb, "VL & EID", firstActiveRow = 2, firstActiveCol = 2)
 }
+if (!is.null(sites_out)) {
+  addWorksheet(wb, "Testing sites")
+  writeData(wb, "Testing sites", sites_out, headerStyle = hs)
+  setColWidths(wb, "Testing sites", cols = 1:ncol(sites_out), widths = "auto")
+  freezePane(wb, "Testing sites", firstRow = TRUE)
+}
+if (!is.null(dist_summary)) {
+  addWorksheet(wb, "Lab distance summary")
+  writeData(wb, "Lab distance summary", dist_summary, headerStyle = hs)
+  setColWidths(wb, "Lab distance summary", cols = 1:ncol(dist_summary), widths = "auto")
+  freezePane(wb, "Lab distance summary", firstRow = TRUE)
+  addWorksheet(wb, "Facility-lab distances")
+  writeData(wb, "Facility-lab distances", select(dist_pairs, -shape), headerStyle = hs)
+  setColWidths(wb, "Facility-lab distances", cols = 1:(ncol(dist_pairs) - 1), widths = "auto")
+  freezePane(wb, "Facility-lab distances", firstRow = TRUE)
+}
 if (!is.null(bcheck)) {
   addWorksheet(wb, "Boundary check")
   writeData(wb, "Boundary check", bcheck, headerStyle = hs)
@@ -1885,5 +2493,5 @@ if (publish_after) {
     tryCatch(source(ps, local = new.env(), encoding = "UTF-8"),
              error = function(e) message("  ! Publishing failed: ", conditionMessage(e),
                                          "\n    The map is saved locally; run ", ps, " to retry."))
-  } else message("Publish script not found next to this script — map saved locally only.")
+  } else message("Publish script not found next to this script \u2014 map saved locally only.")
 }
